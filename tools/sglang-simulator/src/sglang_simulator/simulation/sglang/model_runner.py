@@ -1,11 +1,14 @@
 import logging
-from contextlib import nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from unittest.mock import patch
 
 import torch
 from sglang_simulator.hook import BaseHook
 from sglang_simulator.simulation.manager import ConfigManager, Envs
-from sglang_simulator.simulation.sglang.forward_timing import ForwardClock
+from sglang_simulator.simulation.sglang.forward_timing import (
+    SIM_PP_TIMING_KEY,
+    ForwardClock,
+)
 from sglang_simulator.simulation.sglang.meta_layout import (
     MetaFactories,
     build_meta_model,
@@ -31,6 +34,54 @@ def _make_mock_model_loader(model_runner_type):
     return None
 
 
+@contextmanager
+def _cpu_meta_quant_compat(device):
+    """Allow Blackwell NVFP4/MXFP4 meta-weight construction on a CPU simulator host."""
+    if str(device) != "cpu":
+        yield
+        return
+
+    with ExitStack() as stack:
+        try:
+            from sglang.srt.runtime_context import get_platform, override_platform
+        except ImportError:
+            pass
+        else:
+            platform = get_platform()
+            overrides = {
+                attr: True
+                for attr in ("is_blackwell", "is_sm100")
+                if hasattr(platform, attr) and not getattr(platform, attr)
+            }
+            if overrides:
+                stack.enter_context(override_platform(**overrides))
+
+        try:
+            from sglang.srt.layers.linear import LinearBase
+            from sglang.srt.layers.quantization.mxfp4 import Mxfp4Config
+            from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+        except ImportError:
+            pass
+        else:
+            orig_get_quant_method = Mxfp4Config.get_quant_method
+
+            def _compat_mxfp4_get_quant_method(self, layer, prefix):
+                try:
+                    return orig_get_quant_method(self, layer, prefix)
+                except NotImplementedError:
+                    if isinstance(layer, LinearBase):
+                        return UnquantizedLinearMethod()
+                    return None
+
+            stack.enter_context(
+                patch.object(
+                    Mxfp4Config, "get_quant_method", _compat_mxfp4_get_quant_method
+                )
+            )
+
+        yield
+
+
 class C_ModelRunnerHook(BaseHook):
     HOOK_CLASS_NAME = "ModelRunner"
     HOOK_MODULE_NAME = "sglang.srt.model_executor.model_runner"
@@ -45,6 +96,7 @@ class C_ModelRunnerHook(BaseHook):
             with (
                 model_parallel_layout(self.server_args),
                 getattr(self, "model_context", nullcontext)(),
+                _cpu_meta_quant_compat(self.device),
             ):
                 self.model = build_meta_model(self.model_config, self.device)
             self.dtype = self.model_config.dtype
@@ -73,24 +125,63 @@ class C_ModelRunnerHook(BaseHook):
                 ConfigManager.get_scheduler_config(),
                 disaggregation_mode=self.server_args.disaggregation_mode,
             )
+            pp_group = getattr(self, "pp_group", None)
+            pp_rank = (
+                getattr(pp_group, "rank_in_group", 0) if pp_group is not None else 0
+            )
+            pp_size = getattr(pp_group, "world_size", 1) if pp_group is not None else 1
+            node_rank = int(getattr(self.server_args, "node_rank", 0))
             self.simulation_clock = ForwardClock(
                 predictor,
                 SimulationMode(Envs.simulation_mode()),
                 ignore_cpu_overhead=ConfigManager.ignore_cpu_overhead(),
+                pp_rank=pp_rank,
+                pp_size=pp_size,
+                node_rank=node_rank,
             )
 
-        def wrapped_forward(self, forward_batch, *args, **kwargs):
+        def wrapped_forward(
+            self, forward_batch, *args, pp_proxy_tensors=None, **kwargs
+        ):
             batch = forward_batch
             from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+            from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
             from sglang.srt.model_executor.model_runner import ModelRunnerOutput
 
+            upstream_pp = (
+                pp_proxy_tensors.tensors.get(SIM_PP_TIMING_KEY)
+                if pp_proxy_tensors is not None
+                else None
+            )
+            timing = self.simulation_clock.launch(batch, upstream_pp=upstream_pp)
+            pp_group = getattr(self, "pp_group", None)
+            if pp_group is not None and not pp_group.is_last_rank:
+                # Non-last PP stages pass only lightweight causal timing metadata
+                # through native PPProxyTensors — zero hidden-state tensor payload.
+                proxy = PPProxyTensors(
+                    {
+                        SIM_PP_TIMING_KEY: timing.to_pp_payload(
+                            node_rank=self.simulation_clock.node_rank
+                        )
+                    }
+                )
+                proxy.simulation_timing = timing
+                return ModelRunnerOutput(
+                    logits_output=proxy,
+                    can_run_graph=False,
+                    expert_distribution_metrics=None,
+                )
+
+            # Downstream wrapped_sample only inspects shape[0]; keep width=1 to
+            # avoid allocating (batch_size, vocab_size) float32 tensors every step
+            # during high-concurrency long-decode workloads (e.g. AgentX).
             output = LogitsProcessorOutput(
                 next_token_logits=torch.empty(
-                    size=(batch.batch_size, self.model_config.vocab_size),
+                    size=(batch.batch_size, 1),
                     device=self.device,
                 )
             )
-            output.simulation_timing = self.simulation_clock.launch(batch)
+            output.simulation_timing = timing
             return ModelRunnerOutput(
                 logits_output=output,
                 can_run_graph=False,

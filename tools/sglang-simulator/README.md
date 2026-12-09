@@ -192,19 +192,26 @@ unrelated stale metrics or client wall-clock values. Use the same fresh path in
 both terminals for every run.
 
 Pass deployment parallelism as ordinary SGLang options, for example
-`--tp-size 4 --ep-size 4`, or use the native `--config deployment.yaml`.
-Python callers can pass the same fields to `SGLangSimulationEngine` or pass
-a `ServerArgs` to `SGLangBenchmarkRunner`. Single-replica TP/EP uses one
-scheduler process. The runner constructs the checkpoint architecture on the
-meta device with the target rank's group sizes and quantization. The native
-pool configurator budgets against the simulated accelerator, accounts for
-rank-local parameter and buffer storage, and constructs the native KV layout.
-Requests, page allocation, and cache eviction operate on normal scheduler state.
+`--tp-size 4 --ep-size 4`, `--pp-size 2 --tp-size 4 --disable-overlap-schedule`,
+or use the native `--config deployment.yaml`. Python callers can pass the same
+fields to `SGLangSimulationEngine` or pass a `ServerArgs` to
+`SGLangBenchmarkRunner`. Single-replica TP/EP uses one scheduler process;
+pipeline parallelism (`--pp-size > 1`) keeps one native scheduler process per
+pipeline stage while folding intra-stage TP/EP locally whenever
+`pp_size % nnodes == 0`. Each stage constructs only its own layers on the meta
+device with the target rank's group sizes and quantization, passes lightweight
+causal timing metadata (without allocating activation tensors) through native
+`PPProxyTensors`, and synchronizes KV capacity across stages through the native
+pool configurator. Requests, page allocation, and cache eviction operate on
+normal scheduler state.
 
 ModelRunner predicts a duration from each forward's extend and past-KV lengths.
 The native overlap loop can submit another forward while an earlier result is
 pending. Each result retains its own completion time. Use
-`--disable-overlap-schedule` to select the serial scheduler.
+`--disable-overlap-schedule` to select the serial scheduler (required for
+`--pp-size > 1`). For pipeline-parallel runs, predictors support optional
+`pp_comm_ms`, `stage_weights`, and per-stage `stage_database_paths` (for `ml`
+and `replay`) under `predictor`.
 
 Other server options are normal SGLang command-line arguments. For direct Python
 integration, see
@@ -423,10 +430,13 @@ original exception, so they cannot continue into a later benchmark.
 
 Requirements:
 
-- PD simulation requires `SGLANG_SIMULATOR_OUTPUT_MODE=OFFLINE` (the default).
-  `BLOCKING` is rejected before starting PD instances because its wall clock
-  cannot replay the workload and modelled KV deadlines. Non-PD simulation
-  continues to support both modes.
+- Offline `PDDisaggBenchmarkRunner` requires `SGLANG_SIMULATOR_OUTPUT_MODE=OFFLINE`
+  (the default). For live two-server HTTP 1P1D runs (including closed-loop
+  multi-turn workloads), set `SGLANG_SIMULATOR_OUTPUT_MODE=BLOCKING` and
+  `SGLANG_SIMULATOR_PD_LIVE_BLOCKING=1`; `_SimulationBootstrapServer` coordinates
+  modelled KV wave deadlines over `disaggregation_bootstrap_port` while Decode
+  polls completions asynchronously. Non-PD simulation continues to support both
+  modes.
 - Prefill `ServerArgs` keep a valid production transfer backend so upstream
   argument checks still apply. The simulator entry point swaps in no-network
   managers, senders and receivers inside the simulation process only and never
@@ -492,16 +502,21 @@ send on the deployment you simulate; a send takes as long as its slowest rank.
 3. Set `later_wave_exc_scale` to the mean excursion of later waves divided by
    that of first waves.
 
-For a DeepSeek-V4 model, the simulator sums the registered PD KV bytes per page
-on the prefill rank and divides by its page size in tokens.
-Other models keep the size derived from the model config.
+For models with registered PD buffers, the simulator sums `kv_item_lens` plus
+page-indexed `state_item_lens` on the prefill rank divided by `page_size`, and
+adds per-request fixed states (e.g., Mamba/GDN recurrent state), bounded
+sliding-window states (`SWA`/`BLOCK_SCALE_SWA`), and conditional `DSA_TAIL`
+remainders onto the final KV transfer wave in both `OFFLINE` and live `BLOCKING`
+1P1D modes.
 
 The `ml` predictor makes two independent choices. By instance role, a prefill
-instance loads `prefill_database_path` when it is set, and every other instance
-loads `database_path`. By batch phase, a bundle with separate `prefill` and
-`decode` regressors runs `decode` for batches whose requests all extend by one
-token and `prefill` for every other batch; `prefill_scale_factor` and
-`decode_scale_factor` scale the two phases, as they do for `aisimulate`.
+instance loads `prefill_stage_database_paths` or `prefill_database_path` when
+set (and decode loads `decode_stage_database_paths` or `database_path`), with
+any shared fallback `database_path` loaded lazily when per-stage paths are
+provided. By batch phase, a bundle with separate `prefill` and
+`decode` regressors uses the runtime `ForwardMode` to dispatch `decode` vs
+`prefill` (keeping single-token `EXTEND` batches on `prefill`), scaled by
+`prefill_scale_factor` and `decode_scale_factor`, as for `aisimulate`.
 Set `scheduler.ignore_cpu_overhead` to `true` to keep the simulator's own host
 time off the simulated clock. It requires the default `OFFLINE` simulation mode;
 `BLOCKING` times forwards on the wall clock and rejects it.
@@ -510,6 +525,13 @@ overhead. OFFLINE also excludes that cost from its logical clock. BLOCKING
 starts the device deadline at forward submission and sleeps only for the
 remaining time. A prediction that overruns that deadline can still delay
 client-visible completion.
+
+For `--pp-size > 1`, `collect_baseline` exports per-stage files named
+`TP0-PP{rank}.schedule_batch.jsonl`. Wait briefly after `/stop_profile` returns
+so downstream PP stages finish flushing their files before shutting down the
+server. Train per-stage ML models by passing each stage's file directly (use
+`--forward-modes 1 2` for mixed prefill+decode workloads) and wire them into
+`predictor.stage_database_paths`.
 
 ## Workload formats
 
@@ -533,6 +555,9 @@ pip install -e "tools/sglang-simulator[aisimulate]"
 pip install pytest
 python3 -m pytest -q tools/sglang-simulator/test/test_simulation_sglang_runner.py
 python3 -m pytest -q tools/sglang-simulator/test/test_simulation_sglang_serving.py
+python3 -m pytest -q tools/sglang-simulator/test/test_simulation_pp.py
+python3 -m pytest -q tools/sglang-simulator/test/test_simulation_pd_blocking.py
+python3 -m pytest -q tools/sglang-simulator/test/test_agentx_dataset.py
 python3 -m pytest -q tools/sglang-simulator/test/test_simulation_cache_hit_ratio.py
 python3 -m pytest -q tools/sglang-simulator/test/test_simulation_offline_blocking.py
 python3 -m pytest -q tools/sglang-simulator/test/test_aisimulate_predictor.py

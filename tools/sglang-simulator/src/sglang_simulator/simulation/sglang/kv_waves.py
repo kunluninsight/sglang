@@ -9,17 +9,218 @@ queue, and queues share the bandwidth of the nodes they send from and to.
 from __future__ import annotations
 
 import heapq
+import logging
 import math
 from dataclasses import dataclass
 from typing import Hashable, Iterable, Mapping, Optional, Sequence
 
 from sglang_simulator.simulation.sglang.kv_transfer import KVTransferEstimator
 
+logger = logging.getLogger(__name__)
+
 # A Mooncake transfer queue's worker sends one chunk at a time.
 DEFAULT_MAX_INFLIGHT_WAVES = 1
 # SGLANG_DISAGGREGATION_QUEUE_SIZE: each prefill rank shards its sends over this
 # many queues by destination, so one decode instance always uses the same queue.
 DEFAULT_TRANSFER_QUEUES = 4
+
+
+# State types that transfer one fixed-size slot per request on the final prefill wave.
+_PER_REQUEST_STATE_TYPES = frozenset(
+    {"mamba", "c128_state", "request_row", "qsa_pending"}
+)
+# Page-indexed state types whose transfer volume scales with full sequence pages.
+_PER_PAGE_STATE_TYPES = frozenset(
+    {
+        "qsa_compressed",
+        "dsa",
+        "minimax_dense_kv",
+        "minimax_index_k",
+        "block_scale",
+        "dsv4_c128",
+    }
+)
+# Sliding-window page-indexed state types bounded by KVArgs.state_window_tails.
+_WINDOW_STATE_TYPES = frozenset({"swa", "block_scale_swa"})
+
+
+def extract_kv_layout(
+    kv_args, chunked_prefill_size: Optional[int], kv_pool=None
+) -> dict:
+    """Extract token-linear KV, sliding-window, conditional, and fixed state sizes."""
+    page_size = max(int(getattr(kv_args, "page_size", 1) or 1), 1)
+    kv_page_bytes = sum(int(x) for x in (getattr(kv_args, "kv_item_lens", None) or ()))
+    state_types = getattr(kv_args, "state_types", None) or ()
+    state_item_lens = getattr(kv_args, "state_item_lens", None) or ()
+    state_window_tails = getattr(kv_args, "state_window_tails", None) or ()
+
+    per_page_state_bytes = 0
+    per_request_state_bytes = 0
+    window_states: list[dict] = []
+    dsa_tail_states: list[dict] = []
+    unmodeled_state_types: list[str] = []
+
+    for idx, (st, item_lens) in enumerate(zip(state_types, state_item_lens)):
+        st_name = getattr(st, "value", str(st))
+        entry_bytes = sum(int(x) for x in (item_lens or ()))
+        if entry_bytes <= 0:
+            continue
+        if st_name in _PER_REQUEST_STATE_TYPES:
+            per_request_state_bytes += entry_bytes
+        elif st_name in _PER_PAGE_STATE_TYPES:
+            per_page_state_bytes += entry_bytes
+        elif st_name in _WINDOW_STATE_TYPES:
+            tail = state_window_tails[idx] if idx < len(state_window_tails) else None
+            window_states.append(
+                {
+                    "bytes_per_page": int(entry_bytes),
+                    "window_tail_tokens": None if tail is None else int(tail),
+                }
+            )
+        elif st_name == "dsa_tail":
+            dsa_pool = kv_pool
+            if dsa_pool is not None and getattr(dsa_pool, "use_dsa", False):
+                dsa_pool = getattr(dsa_pool, "full_kv_pool", dsa_pool)
+            kpool_use_compress = (
+                getattr(dsa_pool, "kpool_use_compress", None)
+                if dsa_pool is not None
+                else getattr(kv_args, "kpool_use_compress", None)
+            )
+            if kpool_use_compress is False:
+                continue
+            if kpool_use_compress is True:
+                pool_size = int(
+                    getattr(
+                        dsa_pool if dsa_pool is not None else kv_args,
+                        "index_kpool",
+                        0,
+                    )
+                    or 0
+                )
+                extra = int(
+                    getattr(
+                        dsa_pool if dsa_pool is not None else kv_args,
+                        "tail_extra_slots",
+                        0,
+                    )
+                    or 0
+                )
+                tail_size = pool_size + extra if pool_size > 0 else 0
+                if pool_size > 1 and tail_size >= pool_size:
+                    dsa_tail_states.append(
+                        {
+                            "bytes_per_row": int(entry_bytes),
+                            "pool_size": pool_size,
+                            "tail_size": tail_size,
+                        }
+                    )
+                    continue
+            unmodeled_state_types.append(st_name)
+            logger.warning(
+                "KV_LAYOUT cannot size conditional state type %r (%d bytes) without "
+                "kpool_use_compress/index_kpool metadata; skipping",
+                st_name,
+                entry_bytes,
+            )
+        else:
+            unmodeled_state_types.append(st_name)
+            logger.warning(
+                "KV_LAYOUT ignoring unmodeled KVArgs state type %r (%d bytes)",
+                st_name,
+                entry_bytes,
+            )
+
+    layout: dict = {
+        "page_size": page_size,
+        "bytes_per_token": (kv_page_bytes + per_page_state_bytes) / page_size,
+        "chunked_prefill_size": chunked_prefill_size,
+    }
+    if per_request_state_bytes > 0:
+        layout["state_bytes_per_request"] = int(per_request_state_bytes)
+    if window_states:
+        layout["window_states"] = window_states
+    if dsa_tail_states:
+        layout["dsa_tail_states"] = dsa_tail_states
+    if unmodeled_state_types:
+        layout["unmodeled_state_types"] = unmodeled_state_types
+    return layout
+
+
+def _normalize_window_states(
+    raw: Optional[Sequence],
+) -> tuple[tuple[int, Optional[int]], ...]:
+    if not raw:
+        return ()
+    out: list[tuple[int, Optional[int]]] = []
+    for item in raw:
+        if isinstance(item, Mapping):
+            bpp = int(item["bytes_per_page"])
+            tail = item.get("window_tail_tokens")
+            tail_int = None if tail is None else int(tail)
+        else:
+            bpp = int(item[0])
+            tail_int = None if item[1] is None else int(item[1])
+        if bpp > 0:
+            out.append((bpp, tail_int))
+    return tuple(out)
+
+
+def _normalize_dsa_tail_states(
+    raw: Optional[Sequence],
+) -> tuple[tuple[int, int, int], ...]:
+    if not raw:
+        return ()
+    out: list[tuple[int, int, int]] = []
+    for item in raw:
+        if isinstance(item, Mapping):
+            bpr = int(item["bytes_per_row"])
+            pool_size = int(item["pool_size"])
+            tail_size = int(item.get("tail_size", pool_size))
+        else:
+            bpr, pool_size, tail_size = int(item[0]), int(item[1]), int(item[2])
+        if bpr > 0 and pool_size > 1 and tail_size >= pool_size:
+            out.append((bpr, pool_size, tail_size))
+    return tuple(out)
+
+
+def compute_request_state_bytes(spec, input_length: int) -> int:
+    """Compute total non-linear state transfer bytes for one request of ``input_length``."""
+    if spec is None or input_length <= 0:
+        return 0
+    if isinstance(spec, Mapping):
+        page_size = max(int(spec.get("page_size", 1) or 1), 1)
+        total = max(0, int(spec.get("state_bytes_per_request", 0) or 0))
+        window_states = _normalize_window_states(spec.get("window_states"))
+        dsa_tail_states = _normalize_dsa_tail_states(spec.get("dsa_tail_states"))
+    else:
+        page_size = max(int(getattr(spec, "page_size", 1) or 1), 1)
+        total = max(0, int(getattr(spec, "state_bytes_per_request", 0) or 0))
+        window_states = _normalize_window_states(getattr(spec, "window_states", ()))
+        dsa_tail_states = _normalize_dsa_tail_states(
+            getattr(spec, "dsa_tail_states", ())
+        )
+
+    seq_len = int(input_length)
+    end_page = -(-seq_len // page_size)
+    for bytes_per_page, window_tail_tokens in window_states:
+        if window_tail_tokens is None:
+            pages = end_page
+        elif window_tail_tokens <= 0:
+            pages = 0
+        else:
+            # Match native static_kv_storage.resume_units: floor the window
+            # start down to a page boundary and count pages up to ceil(seq_len).
+            start_tok = max(0, seq_len - window_tail_tokens)
+            start_page = start_tok // page_size
+            pages = max(0, end_page - start_page)
+        total += pages * bytes_per_page
+
+    for bytes_per_row, pool_size, tail_size in dsa_tail_states:
+        n_valid = int(input_length) % pool_size
+        if n_valid > 0:
+            total += round(bytes_per_row * n_valid / tail_size)
+
+    return int(total)
 
 
 @dataclass(frozen=True)
@@ -30,6 +231,9 @@ class WaveOptions:
     page_size: int
     bytes_per_token: float
     bootstrap_alpha_s: float = 0.0
+    state_bytes_per_request: int = 0
+    window_states: tuple[tuple[int, Optional[int]], ...] = ()
+    dsa_tail_states: tuple[tuple[int, int, int], ...] = ()
 
 
 def resolve_wave_options(
@@ -38,7 +242,12 @@ def resolve_wave_options(
     chunked_prefill_size: Optional[int],
     page_size: int,
     bytes_per_token: float,
+    state_bytes_per_request: int = 0,
+    window_states: Optional[Sequence] = None,
+    dsa_tail_states: Optional[Sequence] = None,
+    unmodeled_state_types: Optional[Sequence[str]] = None,
 ) -> WaveOptions:
+    del unmodeled_state_types  # Metadata only; logged in extract_kv_layout.
     serving_chunks = chunked_prefill_size is not None and chunked_prefill_size > 0
     bootstrap_alpha_s = float(kv_transfer_config.get("bootstrap_alpha_s", 0.0))
     if not math.isfinite(bootstrap_alpha_s) or bootstrap_alpha_s < 0:
@@ -49,6 +258,9 @@ def resolve_wave_options(
         page_size=max(int(page_size), 1),
         bytes_per_token=float(bytes_per_token),
         bootstrap_alpha_s=bootstrap_alpha_s,
+        state_bytes_per_request=max(int(state_bytes_per_request), 0),
+        window_states=_normalize_window_states(window_states),
+        dsa_tail_states=_normalize_dsa_tail_states(dsa_tail_states),
     )
 
 
@@ -121,18 +333,20 @@ def waves_from_chunks(
         return []
     page_size = options.page_size
 
-    def wave(index: int, emit: float, start: int, end: int) -> Wave:
+    def wave(index: int, emit: float, start: int, end: int, extra_bytes: int = 0) -> Wave:
         # A wave moves whole pages, so a partial last page costs a full one.
         pages = -(-(end - start) // page_size)
-        nbytes = round(pages * page_size * options.bytes_per_token)
+        nbytes = round(pages * page_size * options.bytes_per_token) + max(0, extra_bytes)
         return Wave(req_id, index, emit, end - start, nbytes)
 
     # Chunks done before the Decode bootstrap are merged into the next send; a
     # prefill that finishes first sends everything once the bootstrap is done.
     bootstrap_done = created_time + options.bootstrap_alpha_s
     last_emit = max(chunks[-1].t, bootstrap_done)
+    # Fixed per-request, SWA window, and conditional DSA-tail states ride the last wave.
+    state_bytes = compute_request_state_bytes(options, input_length)
     if not options.enabled:
-        return [wave(0, last_emit, 0, input_length)]
+        return [wave(0, last_emit, 0, input_length, extra_bytes=state_bytes)]
 
     waves: list[Wave] = []
     sent = 0
@@ -144,7 +358,9 @@ def waves_from_chunks(
         if end > sent:
             waves.append(wave(len(waves), chunk.t, sent, end))
             sent = end
-    waves.append(wave(len(waves), last_emit, sent, input_length))
+    waves.append(
+        wave(len(waves), last_emit, sent, input_length, extra_bytes=state_bytes)
+    )
     return waves
 
 
@@ -325,10 +541,19 @@ def plan_kv_transfers(
             continue
         if p_index not in options:
             layout = kv_layouts[p_index]
+            has_state_payload = bool(
+                layout
+                and (
+                    layout.get("state_bytes_per_request")
+                    or layout.get("window_states")
+                    or layout.get("dsa_tail_states")
+                )
+            )
             if (
                 not layout
                 or not math.isfinite(layout["bytes_per_token"])
-                or layout["bytes_per_token"] <= 0
+                or layout["bytes_per_token"] < 0
+                or (layout["bytes_per_token"] == 0 and not has_state_payload)
             ):
                 raise RuntimeError(
                     f"Prefill instance {p_index} reported no KV cache layout, "

@@ -13,6 +13,7 @@ from sglang_simulator.simulation.sglang import (
     mem_cache_allocator,
     mem_pool_host,
     model_runner,
+    parallel,
     scheduler,
     sgl_kernel_hook,
     unified_radix_cache,
@@ -49,6 +50,7 @@ def install_simulator_hooks() -> None:
             model_runner.C_KVCacheConfiguratorHook,
             model_runner.C_MambaPoolHook,
             model_runner.C_PLEStatePoolHook,
+            parallel.C_GroupCoordinatorHook,
             hicache_storage.C_StorageBackendFactory,
             cache_controller.C_HiCacheController,
             cache_controller.C_HybridCacheController,
@@ -61,7 +63,21 @@ def install_simulator_hooks() -> None:
     )
     from sglang_simulator.compat import is_cpu_engine_enabled
 
+    # Repair TensorMetadata.__module__ on ALL platforms (CPU and CUDA) when
+    # parallel_state was already imported before lazy class hooks were installed.
+    parallel.repair_tensor_metadata_module()
+
     if is_cpu_engine_enabled():
+        import sys
+
+        # If parallel_state was already imported while unpickling ServerArgs,
+        # patch GroupCoordinator directly so multi-rank PP works under spawn.
+        parallel_state_mod = sys.modules.get("sglang.srt.distributed.parallel_state")
+        if parallel_state_mod is not None and hasattr(
+            parallel_state_mod, "GroupCoordinator"
+        ):
+            parallel.C_GroupCoordinatorHook.hook(parallel_state_mod.GroupCoordinator)
+
         # The mock forward never executes a snapshot kernel. Keep the native
         # scheduler's tracking slots and checkpoint placement in CPU simulation.
         from sglang.srt.arg_groups import mamba_hook

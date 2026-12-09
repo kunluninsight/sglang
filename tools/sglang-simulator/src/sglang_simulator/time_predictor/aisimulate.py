@@ -34,6 +34,7 @@ from sglang_simulator.time_predictor.base import (
     InferTimePredictor,
     ScheduleBatch,
     ScheduleRequest,
+    stage_layer_weight,
 )
 from sglang_simulator.utils import get_logger
 
@@ -161,8 +162,9 @@ class AISimulateTimePredictor(InferTimePredictor):
         prefill_min_latency: float = 0,
         workload_distribution: str = "balanced",
         enable_oom_check: bool = False,
+        **kwargs,
     ):
-        super().__init__(model, hw, config)
+        super().__init__(model, hw, config, **kwargs)
 
         self.prefill_scale_factor = prefill_scale_factor
         self.decode_scale_factor = decode_scale_factor
@@ -278,17 +280,28 @@ class AISimulateTimePredictor(InferTimePredictor):
                 latency_dict = results[0]
         return latency_dict
 
-    def predict_infer_time(self, batch: ScheduleBatch) -> float:
-        latency_dict = self.predict_infer_latency_dict(batch)
-        infer_time = sum(latency_dict.values())
-
+    def _scale_phase_latency_ms(self, batch: ScheduleBatch, latency_ms: float) -> float:
         if self._is_oom:
             logger.warning("Out of memory detected during estimation.")
-            infer_time = -infer_time
+            latency_ms = -latency_ms
         if batch.is_decode():
-            infer_time *= self.decode_scale_factor
+            latency_ms *= self.decode_scale_factor
         else:
-            infer_time *= self.prefill_scale_factor
+            latency_ms *= self.prefill_scale_factor
+        return latency_ms
+
+    def _split_compute_and_p2p_ms(self, latency_dict: dict) -> tuple[float, float]:
+        p2p_ms = sum(
+            float(value)
+            for name, value in latency_dict.items()
+            if name.endswith("_p2p")
+        )
+        compute_ms = sum(float(value) for value in latency_dict.values()) - p2p_ms
+        return compute_ms, p2p_ms
+
+    def predict_infer_time(self, batch: ScheduleBatch) -> float:
+        latency_dict = self.predict_infer_latency_dict(batch)
+        infer_time = self._scale_phase_latency_ms(batch, sum(latency_dict.values()))
 
         if not batch.is_decode():
             infer_time = (
@@ -298,3 +311,43 @@ class AISimulateTimePredictor(InferTimePredictor):
             )
 
         return infer_time / 1e3
+
+    def predict_stage_time(
+        self, batch: ScheduleBatch, pp_rank: int = 0, pp_size: int = 1
+    ) -> float:
+        if pp_size <= 1:
+            return self.predict_infer_time(batch)
+        if batch.is_empty():
+            return 0.0
+        # AISimulate models all pp_size stages plus (pp_size - 1) P2P hops in
+        # latency_dict. Split out the P2P entries so each stage charges only its
+        # own layer compute while predict_pp_comm_time charges per-hop P2P.
+        latency_dict = self.predict_infer_latency_dict(batch)
+        compute_ms, _ = self._split_compute_and_p2p_ms(latency_dict)
+        compute_ms = self._scale_phase_latency_ms(batch, compute_ms)
+        weight = stage_layer_weight(
+            getattr(self.model, "num_hidden_layers", None),
+            pp_rank,
+            pp_size,
+            stage_weights=self._stage_weights,
+        )
+        stage_ms = compute_ms * weight
+        if not batch.is_decode() and self.prefill_min_latency > 0 and stage_ms > 0:
+            stage_ms = max(stage_ms, self.prefill_min_latency * weight)
+        return stage_ms / 1e3
+
+    def predict_pp_comm_time(
+        self,
+        batch: ScheduleBatch,
+        src_stage: int,
+        dst_stage: int,
+        pp_size: int = 1,
+    ) -> float:
+        if pp_size <= 1 or batch.is_empty():
+            return 0.0
+        if self._pp_comm_s is not None:
+            return self._pp_comm_s
+        latency_dict = self.predict_infer_latency_dict(batch)
+        _, p2p_ms = self._split_compute_and_p2p_ms(latency_dict)
+        p2p_ms = self._scale_phase_latency_ms(batch, p2p_ms)
+        return max(p2p_ms, 0.0) / (pp_size - 1) / 1e3

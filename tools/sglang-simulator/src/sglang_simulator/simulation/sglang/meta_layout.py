@@ -95,6 +95,28 @@ def build_meta_model(config, device):
             return torch.cpu if device is None else native_device_module(device)
 
         device_context = patch.object(torch, "get_device_module", get_device_module)
+    # Multi-node meta-model construction (e.g. cross-node PP with folded TP) can
+    # trigger topology probes like MultimemAllGatherer -> in_the_same_node_as(),
+    # which allocate CPU tensors that MetaFactories redirects to "meta" and then
+    # call .tolist(). Short-circuit topology probes while building meta weights.
+    same_node_context = nullcontext()
+    try:
+        from sglang.srt.distributed import parallel_state
+
+        if hasattr(parallel_state, "in_the_same_node_as"):
+
+            def _meta_in_the_same_node_as(pg, source_rank=0):
+                try:
+                    size = torch.distributed.get_world_size(pg)
+                except Exception:
+                    size = 1
+                return [True] * size
+
+            same_node_context = patch.object(
+                parallel_state, "in_the_same_node_as", _meta_in_the_same_node_as
+            )
+    except Exception:
+        pass
     quant = _get_quantization_config(config, load)
     with (
         set_default_torch_dtype(config.dtype),
@@ -103,6 +125,7 @@ def build_meta_model(config, device):
         rope_context,
         host_table_context,
         device_context,
+        same_node_context,
     ):
         return _initialize_model(config, load, quant)
 

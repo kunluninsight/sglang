@@ -216,6 +216,30 @@ class ConfigManager:
         cls.ignore_cpu_overhead()
         config = cls._get_raw_config()
         predictor_config = config.get("predictor", {})
+        pp_kwargs = {}
+        if predictor_config.get("pp_comm_ms") is not None:
+            pp_kwargs["pp_comm_ms"] = predictor_config["pp_comm_ms"]
+        if predictor_config.get("decode_pp_comm_ms") is not None:
+            pp_kwargs["decode_pp_comm_ms"] = predictor_config["decode_pp_comm_ms"]
+        if predictor_config.get("stage_weights") is not None:
+            pp_kwargs["stage_weights"] = predictor_config["stage_weights"]
+        raw_stage_paths = (
+            predictor_config.get("prefill_stage_database_paths")
+            if disaggregation_mode == "prefill"
+            and predictor_config.get("prefill_stage_database_paths") is not None
+            else (
+                predictor_config.get("decode_stage_database_paths")
+                if disaggregation_mode == "decode"
+                and predictor_config.get("decode_stage_database_paths") is not None
+                else predictor_config.get("stage_database_paths")
+            )
+        )
+        resolved_stage_paths = (
+            [cls.resolve_config_relative_path(path) for path in raw_stage_paths]
+            if raw_stage_paths is not None
+            else None
+        )
+
         if predictor_config.get("name") == "aisimulate":
             from sglang_simulator.time_predictor.aisimulate import (
                 AISimulateTimePredictor,
@@ -243,6 +267,7 @@ class ConfigManager:
                 prefill_min_latency=prefill_min_latency,
                 workload_distribution=workload_distribution,
                 enable_oom_check=enable_oom_check,
+                **pp_kwargs,
             )
         elif predictor_config.get("name") == "ml":
             from sglang_simulator.time_predictor.ml import MLTimePredictor
@@ -255,9 +280,18 @@ class ConfigManager:
                 hw=hw,
                 config=sched_config,
                 database_path=cls.resolve_config_relative_path(database_path),
+                stage_database_paths=resolved_stage_paths,
                 latency_scale=predictor_config.get("latency_scale", 1.0),
                 prefill_scale_factor=predictor_config.get("prefill_scale_factor", 1.0),
                 decode_scale_factor=predictor_config.get("decode_scale_factor", 1.0),
+                decode_latency_scale=predictor_config.get("decode_latency_scale"),
+                extend_step_overhead_ms=predictor_config.get(
+                    "extend_step_overhead_ms", 0.0
+                ),
+                decode_step_overhead_ms=predictor_config.get(
+                    "decode_step_overhead_ms", 0.0
+                ),
+                **pp_kwargs,
             )
         elif predictor_config.get("name") == "replay":
             from sglang_simulator.time_predictor.replay import ReplayTimePredictor
@@ -269,11 +303,21 @@ class ConfigManager:
                 database_path=cls.resolve_config_relative_path(
                     predictor_config.get("database_path")
                 ),
+                stage_database_paths=resolved_stage_paths,
                 miss_fallback_seconds=predictor_config.get(
                     "miss_fallback_seconds", 0.0
                 ),
                 miss_strategy=predictor_config.get("miss_strategy", "zero"),
                 miss_knn_k=predictor_config.get("miss_knn_k", 3),
+                latency_scale=predictor_config.get("latency_scale", 1.0),
+                decode_latency_scale=predictor_config.get("decode_latency_scale"),
+                extend_step_overhead_ms=predictor_config.get(
+                    "extend_step_overhead_ms", 0.0
+                ),
+                decode_step_overhead_ms=predictor_config.get(
+                    "decode_step_overhead_ms", 0.0
+                ),
+                **pp_kwargs,
             )
         else:
             name = predictor_config.get("name")

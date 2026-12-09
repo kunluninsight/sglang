@@ -13,9 +13,15 @@ import numpy as np
 import sklearn
 from sglang_simulator.time_predictor.ml_features import (
     ML_FEATURE_NAMES,
-    extract_ml_features,
+    ML_FEATURE_NAMES_V2,
+    extract_ml_features_for_schema,
 )
 from sklearn.ensemble import HistGradientBoostingRegressor
+
+FEATURE_SCHEMAS = {
+    "v1": ML_FEATURE_NAMES,
+    "v2": ML_FEATURE_NAMES_V2,
+}
 
 MONOTONIC_FEATURES = {
     "batch_size",
@@ -29,10 +35,13 @@ MONOTONIC_FEATURES = {
     "log1p_sum_past",
     "log1p_sum_attn_flops",
     "batch_size_x_sum_extend",
+    "sum_decode_past",
+    "sum_prefill_extend",
+    "sum_prefill_past",
 }
 
 
-def load_rows(roots, forward_modes, max_latency):
+def load_rows(roots, forward_modes, max_latency, feature_names=ML_FEATURE_NAMES):
     files = set()
     for value in roots:
         root = Path(value).expanduser().resolve()
@@ -66,7 +75,9 @@ def load_rows(roots, forward_modes, max_latency):
                     past = [r["prefix_indices_len"] for r in requests]
                     if any(type(v) is not int or v < 0 for v in extend + past):
                         raise ValueError("token lengths must be non-negative integers")
-                    features = extract_ml_features(extend, past)
+                    features = extract_ml_features_for_schema(
+                        extend, past, feature_names
+                    )
                 except (KeyError, TypeError, ValueError, OverflowError) as exc:
                     raise ValueError(f"{path}:{number}: {exc}") from exc
                 rows.append((path.parent, features, latency))
@@ -92,7 +103,7 @@ def as_arrays(rows):
     return np.asarray([r[1] for r in rows]), np.asarray([r[2] for r in rows])
 
 
-def train_model(rows, loss, seed):
+def train_model(rows, loss, seed, feature_names=ML_FEATURE_NAMES):
     model = HistGradientBoostingRegressor(
         loss="quantile" if loss == "p50" else "squared_error",
         quantile=0.5 if loss == "p50" else None,
@@ -100,7 +111,7 @@ def train_model(rows, loss, seed):
         learning_rate=0.04,
         max_leaf_nodes=63,
         l2_regularization=0.1,
-        monotonic_cst=[int(name in MONOTONIC_FEATURES) for name in ML_FEATURE_NAMES],
+        monotonic_cst=[int(name in MONOTONIC_FEATURES) for name in feature_names],
         early_stopping=len(rows) > 1,
         validation_fraction=0.15,
         n_iter_no_change=20,
@@ -141,6 +152,12 @@ def parse_args(argv=None):
     )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--loss", choices=("l2", "p50", "both"), default="both")
+    parser.add_argument(
+        "--feature-schema",
+        choices=("v1", "v2"),
+        default="v1",
+        help="Feature schema version: v1 (18 features) or v2 (24 features with prefill/decode split).",
+    )
     args = parser.parse_args(argv)
     if not math.isfinite(args.max_latency) or args.max_latency <= 0:
         parser.error("--max-latency must be finite and positive")
@@ -149,17 +166,20 @@ def parse_args(argv=None):
 
 def main(argv=None):
     args = parse_args(argv)
+    feature_names = FEATURE_SCHEMAS[args.feature_schema]
     output = Path(args.out_dir).expanduser()
     if output.exists() and (not output.is_dir() or any(output.iterdir())):
         raise FileExistsError(f"training output directory must be empty: {output}")
-    rows, skipped = load_rows(args.data_root, args.forward_modes, args.max_latency)
+    rows, skipped = load_rows(
+        args.data_root, args.forward_modes, args.max_latency, feature_names
+    )
     if not rows:
         raise ValueError(
             f"no usable training rows under {args.data_root}; skipped={skipped}"
         )
     if args.test_data_root:
         test, test_skipped = load_rows(
-            args.test_data_root, args.forward_modes, args.max_latency
+            args.test_data_root, args.forward_modes, args.max_latency, feature_names
         )
         if not test:
             raise ValueError(
@@ -180,6 +200,8 @@ def main(argv=None):
     output.mkdir(parents=True, exist_ok=True)
     summary = {
         "seed": args.seed,
+        "feature_schema": args.feature_schema,
+        "n_features": len(feature_names),
         "split": "independent" if args.test_data_root else "within_case_50_50",
         "train_rows": len(train),
         "test_rows": len(test),
@@ -190,18 +212,18 @@ def main(argv=None):
     }
     features, latency = as_arrays(test)
     for loss in ("l2", "p50") if args.loss == "both" else (args.loss,):
-        model = train_model(train, loss, args.seed)
+        model = train_model(train, loss, args.seed, feature_names)
         errors = np.abs(model.predict(features) - latency)
         summary["metrics"][loss] = {
             "MAE_ms": float(errors.mean() * 1000),
             "MAPE_pct": float((errors / latency).mean() * 100),
         }  # codespell:ignore mape
         if not args.test_data_root:
-            model = train_model(rows, loss, args.seed)
+            model = train_model(rows, loss, args.seed, feature_names)
         # Runtime validates the ordered feature ABI before making predictions.
         bundle = {
             "model": model,
-            "features": list(ML_FEATURE_NAMES),
+            "features": list(feature_names),
             "sklearn_version": sklearn.__version__,
         }
         with (output / f"latency_model_hgbmono_{loss}.pkl").open("xb") as destination:

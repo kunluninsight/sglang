@@ -79,11 +79,18 @@ def _disaggregation_mode(target):
     return target.disaggregation_mode
 
 
-def validate_pd_simulation_mode() -> None:
-    """PD replays workload timestamps, which require the OFFLINE clock."""
+def is_live_blocking_pd_enabled() -> bool:
+    """Return whether live two-server HTTP BLOCKING PD disaggregation is enabled."""
+    return os.getenv("SGLANG_SIMULATOR_PD_LIVE_BLOCKING") == "1"
+
+
+def validate_pd_simulation_mode(*, allow_live_blocking: bool = False) -> None:
+    """PD offline replay requires OFFLINE mode unless live BLOCKING PD is opted in."""
     from sglang_simulator.simulation.manager.env import Envs
 
     if Envs.simulation_mode() != "OFFLINE":
+        if allow_live_blocking and is_live_blocking_pd_enabled():
+            return
         raise ValueError("PD simulation requires OFFLINE mode")
 
 
@@ -91,7 +98,7 @@ def apply_simulator_server_args(target) -> None:
     """Apply simulator-owned values before constructing the final ServerArgs."""
     mode = _disaggregation_mode(target)
     if mode in ("prefill", "decode"):
-        validate_pd_simulation_mode()
+        validate_pd_simulation_mode(allow_live_blocking=True)
     overrides = SIMULATOR_SERVER_ARG_OVERRIDES.copy()
     device = (
         target.get("device")
@@ -114,7 +121,7 @@ def apply_simulator_server_args(target) -> None:
 def validate_simulator_server_args(server_args) -> None:
     """Fail early if a process bypassed a simulator-owned launch entry point."""
     if _disaggregation_mode(server_args) in ("prefill", "decode"):
-        validate_pd_simulation_mode()
+        validate_pd_simulation_mode(allow_live_blocking=True)
     mismatches = [
         f"{name}={getattr(server_args, name, None)!r} (expected {expected!r})"
         for name, expected in SIMULATOR_SERVER_ARG_OVERRIDES.items()
