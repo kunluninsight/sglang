@@ -44,7 +44,6 @@ class SGLangServingRunner:
             SGLANG_USE_CPU_ENGINE="1",
             SGLANG_SIMULATOR_CONFIG_PATH=str(config_path),
             SGLANG_SIMULATOR_OUTPUT_MODE=mode.upper(),
-            SGLANG_SIMULATOR_OUTPUT_DIR=str(self.output_dir),
         )
         cmd = [
             sys.executable,
@@ -123,6 +122,7 @@ class SGLangServingRunner:
         workload: str = "sharegpt",
         request_rate=None,
         seed=42,
+        profile=False,
     ) -> dict:
         client = (
             ["-m", "sglang.benchmark.serving"]
@@ -144,7 +144,9 @@ class SGLangServingRunner:
         ]
         env = os.environ.copy()
         if self.mode == "offline":
-            env["SGLANG_SIMULATOR_OUTPUT_DIR"] = str(self.output_dir)
+            cmd.append("--output-details")
+            if profile:
+                cmd.extend(["--profile", f"--profile-output-dir={self.output_dir}"])
         if request_rate is not None:
             cmd.extend([f"--request-rate={request_rate}", f"--seed={seed}"])
 
@@ -182,9 +184,8 @@ class SGLangServingRunner:
             for name in ("request.jsonl", "iteration.jsonl", "metrics.json"):
                 assert not (self.output_dir / name).exists()
             return json.loads(output_file.read_text().splitlines()[-1])
-        return json.loads(
-            (self.output_dir / "metrics.json").read_text(encoding="utf-8")
-        )
+        assert not list(self.output_dir.rglob("request.jsonl"))
+        return json.loads(output_file.read_text().splitlines()[-1])
 
     def shutdown(self):
         for server in self.servers:

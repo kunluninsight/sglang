@@ -6,7 +6,7 @@ loaders.  It only owns the simulator-specific parts of the protocol:
 * convert request-rate or trace timestamps into logical arrival timestamps;
 * inject the internal ``sampling_params.custom_params.simulation`` metadata;
 * avoid client-side pacing in OFFLINE mode; and
-* display backend-produced simulator metrics when they are locally available.
+* aggregate the logical-time statistics in completed responses.
 
 User datasets must not contain simulator metadata.
 """
@@ -14,17 +14,18 @@ User datasets must not contain simulator metadata.
 import argparse
 import contextlib
 import json
-import os
 import re
 import sys
-from dataclasses import fields
-from pathlib import Path
+from types import SimpleNamespace
 from typing import AsyncGenerator, List, Optional
+from unittest.mock import patch
 
 import aiohttp
 import numpy as np
 from sglang_simulator.compat import validate_benchmark_runtime
 from sglang_simulator.dataset.autobench import register_autobench_dataset
+from sglang_simulator.simulation.utils import summarize_request_outputs
+from sglang_simulator.utils.json import CustomJsonEncoder
 
 register_autobench_dataset()
 
@@ -32,40 +33,24 @@ from sglang.benchmark import serving
 from sglang.benchmark.datasets.common import DatasetRow
 
 _ORIGINAL_AIOHTTP_REQUEST = None
-_ORIGINAL_CALCULATE_METRICS = serving.calculate_metrics
 _ORIGINAL_GET_REQUEST = serving.get_request
 _ORIGINAL_RUN_BENCHMARK = serving.run_benchmark
 _SIMULATOR_MODE = "offline"
 _USE_TRACE_TIMESTAMPS = False
 
 
-def _metrics_path() -> Path:
-    output_dir = Path(
-        os.getenv("SGLANG_SIMULATOR_OUTPUT_DIR", "/tmp/sglang_simulator/output")
-    )
-    return output_dir / "metrics.json"
-
-
-def _load_backend_metrics() -> Optional[dict]:
-    metrics_path = _metrics_path()
-    if not metrics_path.is_file():
-        return None
-    return json.loads(metrics_path.read_text(encoding="utf-8"))
-
-
 class _DurationReplacingStream:
     """Keep SGLang's output format but print the simulated duration."""
 
-    def __init__(self, target):
+    def __init__(self, target, metrics):
         self.target = target
+        self.metrics = metrics
 
     def write(self, text):
-        if "Benchmark duration (s):" in text:
-            metrics = _load_backend_metrics()
-            if metrics is not None and "duration" in metrics:
-                text = "{:<40} {:<10.2f}".format(
-                    "Benchmark duration (s):", metrics["duration"]
-                )
+        if "Benchmark duration (s):" in text and "duration" in self.metrics:
+            text = "{:<40} {:<10.2f}".format(
+                "Benchmark duration (s):", self.metrics["duration"]
+            )
         return self.target.write(text)
 
     def flush(self):
@@ -161,38 +146,68 @@ def install_aiohttp_json_hijack(
     aiohttp.ClientSession._request = patched_request
 
 
-def simulator_calculate_metrics(*args, **kwargs):
-    """Use simulator metrics; mark unsupported client-only fields with -1."""
-    client_metrics, output_lens = _ORIGINAL_CALCULATE_METRICS(*args, **kwargs)
-    backend_metrics = _load_backend_metrics()
-    if backend_metrics is None:
-        print(
-            f"Simulator metrics are not available at {_metrics_path()}; "
-            "showing client-side benchmark metrics."
+def summarize_outputs(responses, wall_duration):
+    outputs = []
+    for response in responses:
+        if not response.success:
+            continue
+        row = getattr(response, "simulation_output", None)
+        if row is None:
+            raise RuntimeError("OFFLINE /generate response is missing meta_info.output")
+        gaps = row["gen_token_latencies"]
+        response.start_time = row["created_time"]
+        response.output_len = row["output_length"]
+        response.latency = sum(gaps)
+        response.ttft = gaps[0] if gaps else 0.0
+        response.itl = gaps[1:]
+        outputs.append(row)
+    metrics, _ = summarize_request_outputs(outputs)
+    metrics["time_cost"] = wall_duration
+    return metrics
+
+
+def _run_offline_benchmark(args):
+    metrics = {}
+    request_outputs = []
+    record_prompt_len = serving._record_server_prompt_len
+    calculate_metrics = serving.calculate_metrics
+
+    def record_response(data, response):
+        record_prompt_len(data, response)
+        meta = data.get("meta_info") or {}
+        if meta.get("finish_reason") and "output" in meta:
+            response.simulation_output = meta["output"][-1]
+
+    def calculate(*, outputs, dur_s, **kwargs):
+        metrics.update(summarize_outputs(outputs, dur_s))
+        request_outputs.extend(
+            getattr(row, "simulation_output", None) for row in outputs
         )
-        return client_metrics, output_lens
+        result, lengths = calculate_metrics(
+            outputs=outputs, dur_s=metrics["duration"], **kwargs
+        )
+        for key, value in metrics.items():
+            if hasattr(result, key):
+                setattr(result, key, value)
+        return result, lengths
 
-    metric_names = {field.name for field in fields(serving.BenchmarkMetrics)}
-    values = {name: backend_metrics.get(name, -1) for name in metric_names}
-    return serving.BenchmarkMetrics(**values), output_lens
+    def dump_result(record):
+        record = {**record, **metrics}
+        if args.output_details:
+            record["request_outputs"] = request_outputs
+        return json.dumps(record, cls=CustomJsonEncoder)
 
-
-def _replace_output_file_duration(
-    args: argparse.Namespace, simulated_duration: float
-) -> None:
-    output_file = getattr(args, "output_file", None)
-    if not output_file:
-        return
-    path = Path(output_file)
-    if not path.is_file():
-        return
-    lines = path.read_text(encoding="utf-8").splitlines()
-    if not lines:
-        return
-    last_result = json.loads(lines[-1])
-    last_result["duration"] = simulated_duration
-    lines[-1] = json.dumps(last_result)
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    # The native benchmark calls json.dumps for its final JSONL record.
+    with (
+        patch.object(
+            serving, "json", SimpleNamespace(loads=json.loads, dumps=dump_result)
+        ),
+        patch.object(serving, "_record_server_prompt_len", record_response),
+        patch.object(serving, "calculate_metrics", calculate),
+        contextlib.redirect_stdout(_DurationReplacingStream(sys.stdout, metrics)),
+    ):
+        result = _ORIGINAL_RUN_BENCHMARK(args)
+    return {**result, **metrics, "request_outputs": request_outputs}
 
 
 def simulator_run_benchmark(args: argparse.Namespace):
@@ -207,17 +222,9 @@ def simulator_run_benchmark(args: argparse.Namespace):
             "benchmark adapter"
         )
     _USE_TRACE_TIMESTAMPS = getattr(args, "use_trace_timestamps", False)
-    args.profile = True
-    with contextlib.redirect_stdout(_DurationReplacingStream(sys.stdout)):
-        result = _ORIGINAL_RUN_BENCHMARK(args)
-
-    backend_metrics = _load_backend_metrics()
-    if backend_metrics is not None and "duration" in backend_metrics:
-        simulated_duration = backend_metrics["duration"]
-        if isinstance(result, dict):
-            result["duration"] = simulated_duration
-        _replace_output_file_duration(args, simulated_duration)
-    return result
+    if _SIMULATOR_MODE == "offline":
+        return _run_offline_benchmark(args)
+    return _ORIGINAL_RUN_BENCHMARK(args)
 
 
 def _extract_simulator_args(argv: list[str]) -> tuple[str, list[str]]:
@@ -263,7 +270,6 @@ def cli_main() -> None:
     sys.argv = [sys.argv[0], *remaining]
 
     serving.get_request = simulator_get_request
-    serving.calculate_metrics = simulator_calculate_metrics
     serving.run_benchmark = simulator_run_benchmark
     install_aiohttp_json_hijack()
 

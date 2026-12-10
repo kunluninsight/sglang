@@ -221,6 +221,7 @@ def _sim_load_to_device_per_layer(
 def _sim_backup_from_device_all_layer(
     self, device_pool, host_indices, device_indices, io_backend
 ) -> None:
+    # This also validates index counts and pool-specific page alignment.
     segment_lengths = _transfer_segment_lengths(self, host_indices, device_indices)
     if not len(segment_lengths):
         return

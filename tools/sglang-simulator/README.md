@@ -142,20 +142,86 @@ no estimator SDK installed, the SDK-dependent cases fail at server startup;
 it is not skipped. The CPU CI workflow runs the full suite in a single
 AISimulate environment with the real SDK installed.
 
+## Native Python engine API
+
+Save this example as a Python script and run it from `tools/sglang-simulator`.
+It uses SGLang's native `Engine` with the bundled model config and Replay table
+on CPU. Install the simulator hooks at module scope, before importing any `sglang` module,
+so spawned workers also install them when they import the script.
+
+```python
+import asyncio
+import os
+from pathlib import Path
+
+os.environ["SGLANG_USE_CPU_ENGINE"] = "1"
+os.environ["CUDA_VISIBLE_DEVICES"] = ""
+os.environ["SGLANG_SIMULATOR_OUTPUT_MODE"] = "OFFLINE"
+os.environ["SGLANG_SIMULATOR_CONFIG_PATH"] = str(
+    Path("examples/sim_configs/replay.json").resolve()
+)
+
+from sglang_simulator.simulation.sglang.hook_bootstrap import install_simulator_runtime_hooks
+
+# This must run before any import of sglang or its submodules, including indirect imports.
+install_simulator_runtime_hooks()
+
+from sglang.srt.entrypoints.engine import Engine
+
+
+async def run_round(engine):
+    # Each tuple contains a request ID, input token IDs and a logical arrival time in seconds.
+    trace = [("a", [42, 43, 44, 45], 0.0), ("b", [42, 43, 44, 46], 0.1)]
+
+    async def submit(rid, ids, arrival):
+        result = await engine.async_generate(
+            rid=rid,
+            input_ids=ids,
+            sampling_params={
+                "max_new_tokens": 1,
+                "ignore_eos": True,
+                "custom_params": {
+                    "simulation": {"created_time": arrival, "total_request": len(trace)}
+                },
+            },
+        )
+        meta = result["meta_info"]
+        stats = meta["output"][-1]
+        print(rid, "TTFT (s)", stats["gen_token_latencies"][0], "cached tokens", meta["cached_tokens"])
+
+    await asyncio.gather(*(submit(*row) for row in trace))
+
+
+if __name__ == "__main__":
+    with Engine(
+        model_path="test/assets/qwen3-8b",
+        device="cpu",
+        attention_backend="torch_native",
+        disable_prefill_cuda_graph=True,
+        disable_decode_cuda_graph=True,
+        load_format="dummy",
+        skip_tokenizer_init=True,
+    ) as engine:
+        engine.loop.run_until_complete(run_round(engine))
+```
+
+`OFFLINE` starts a round once all `total_request` requests have arrived. Give each
+request a unique ID and submit the whole round concurrently. In `BLOCKING`, omit
+`custom_params["simulation"]` and send each request at its wall-clock arrival time.
+Both modes return simulator metrics in the final response. The first entry in
+`gen_token_latencies` is TTFT and subsequent entries are inter-token latencies,
+all in seconds. For a workload's KV cache hit rate, divide the sum of
+`meta_info["cached_tokens"]` by the sum of `meta_info["prompt_tokens"]`.
+
 ## Serving mode
 
-Choose a fresh output directory and export it in the server terminal before
-starting the server (`SGLANG_USE_CPU_ENGINE=1` can be omitted when `sglang-cpu`
-is installed):
+Start the server in OFFLINE mode (`SGLANG_USE_CPU_ENGINE=1` can be omitted
+when `sglang-cpu` is installed).
 
 ```bash
 export SGLANG_USE_CPU_ENGINE=1
 export CUDA_VISIBLE_DEVICES=""
 export SGLANG_SIMULATOR_OUTPUT_MODE=OFFLINE
-export SIMULATOR_OUTPUT_DIR=/tmp/sglang-simulator-serving-001
-test ! -e "$SIMULATOR_OUTPUT_DIR"
-export SGLANG_SIMULATOR_OUTPUT_DIR="$SIMULATOR_OUTPUT_DIR"
-export SGLANG_ADMIN_API_KEY=<key>
 
 python3 -m sglang_simulator.simulation.sglang.launch_server \
   --model-path /absolute/path/to/model \
@@ -163,14 +229,11 @@ python3 -m sglang_simulator.simulation.sglang.launch_server \
   --port 30000
 ```
 
-In the benchmark terminal, export the same output directory and admin key before sending
-timestamped traffic with the simulator-aware benchmark adapter:
+In the benchmark terminal, send timestamped traffic with the simulator-aware
+benchmark adapter.
 
 ```bash
 cd /path/to/sglang
-export SIMULATOR_OUTPUT_DIR=/tmp/sglang-simulator-serving-001
-export SGLANG_SIMULATOR_OUTPUT_DIR="$SIMULATOR_OUTPUT_DIR"
-export SGLANG_ADMIN_API_KEY=<key>
 
 python3 benchmark/simulator/bench_serving.py \
   --simulator-mode offline \
@@ -181,17 +244,17 @@ python3 benchmark/simulator/bench_serving.py \
   --dataset-path /absolute/path/to/trace.jsonl \
   --use-trace-timestamps \
   --num-prompts 100 \
-  --profile \
-  --output-file "$SIMULATOR_OUTPUT_DIR/benchmark.json"
+  --output-file benchmark.json
 ```
 
-The server and benchmark are separate processes, so exporting
-`SGLANG_SIMULATOR_OUTPUT_DIR` in the server terminal does not configure the
-benchmark terminal. The benchmark adapter reads `metrics.json` from this path
-after profiling and uses those server-side logical-time metrics for its serving
-table and output file. If the benchmark points at another directory, it may show
-unrelated stale metrics or client wall-clock values. Use the same fresh path in
-both terminals for every run.
+In both modes, the final `/generate` response includes the request's simulator statistics in
+`meta_info["output"][-1]`, the last item in SGLang's native custom output list.
+For streaming requests, read it from the event with a finish reason.
+The record contains the request ID, token counts, arrival and queue timestamps,
+per-token latencies in seconds, and cache hits. `OFFLINE` uses the simulator's
+logical clock. `BLOCKING` measures request events on the scheduler's wall clock.
+The OFFLINE benchmark aggregates these responses locally. Pass `--output-details` to include
+`request_outputs` in its result file.
 
 Pass deployment parallelism as ordinary SGLang options, for example
 `--tp-size 4 --ep-size 4`, or use the native `--config deployment.yaml`.
@@ -265,9 +328,16 @@ server. The client measures TTFT, inter-token latency, throughput and end-to-end
 duration. The simulator keeps no request or iteration history. Profiling, an
 admin key and a shared output directory are unnecessary for these measurements.
 
-In `OFFLINE`, use the simulator benchmark adapter and point its
-`SGLANG_SIMULATOR_OUTPUT_DIR` at the server's output directory. The serving
-table and benchmark file then use the logical-time measurements from `metrics.json`.
+In `OFFLINE`, the simulator measures cache transfers and batch timings on every
+iteration. To retain iteration records, send `{"output_dir": "/tmp/run-1"}` to `POST /start_profile`
+before the workload. `POST /stop_profile` writes `/tmp/run-1/iteration.jsonl`
+on the server. When the request omits `output_dir`, the simulator uses the
+deprecated `SGLANG_SIMULATOR_OUTPUT_DIR` if set, then falls back to
+`/tmp/sglang_simulator/output`.
+The serving benchmark accepts `--profile --profile-output-dir DIR` and creates
+a timestamped subdirectory per run. With the in-process runner, pass `output_dir`
+to `SGLangBenchmarkRunner`, enable `BenchmarkConfig(profile=True)`, and read
+`runner.get_iteration_stats()`.
 
 ## Configuration
 
