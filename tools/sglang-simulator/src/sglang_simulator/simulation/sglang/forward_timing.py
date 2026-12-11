@@ -201,3 +201,46 @@ def offline_time(ignore_cpu_overhead=False):
     last = StateManager.get_last_real_time_ts()
     elapsed = StateManager.elapsed_without_prediction(time.time()) if last else 0.0
     return StateManager.get_global_clock() + elapsed
+
+
+def compute_pipelined_step_timing(
+    now: float,
+    prev_ready_at: float,
+    upstream_ready_at: float,
+    stage_duration: float,
+    load_duration: float,
+    load_layers: int,
+    *,
+    sync_fn=None,
+) -> tuple[float, float]:
+    """Compute (ready_at, visible_load) for a forward with optional L2 load.
+
+    When KV load-back transfers layer-by-layer (load_layers > 1), layer 0
+    compute waits only for layer 0 H2D (plus any prior in-flight forward or
+    upstream PP activations), and the final layer completes after both the
+    compute chain and the final H2D layer plus one compute layer. Single-shot
+    all-layer transfers (load_layers <= 1) stay fully serialized before
+    compute.
+    """
+    first_layer_load = (
+        load_duration / load_layers
+        if load_duration > 0 and load_layers > 1
+        else load_duration
+    )
+    compute_start = max(prev_ready_at, now + first_layer_load, upstream_ready_at)
+    if sync_fn is not None:
+        compute_start = sync_fn(compute_start)
+
+    base_ready_at = max(now, prev_ready_at, upstream_ready_at) + stage_duration
+    if load_duration > 0 and load_layers > 1 and stage_duration > 0:
+        ready_at = max(
+            compute_start + stage_duration,
+            now + load_duration + stage_duration / load_layers,
+        )
+        if sync_fn is not None:
+            ready_at = sync_fn(ready_at)
+    else:
+        ready_at = compute_start + stage_duration
+
+    visible_load = max(ready_at - base_ready_at, 0.0)
+    return ready_at, visible_load

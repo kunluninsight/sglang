@@ -12,6 +12,7 @@ from sglang_simulator.simulation.sglang.forward_timing import (
     AttentionDPTimingCoordinator,
     ForwardTiming,
     ForwardTimingCoordinator,
+    compute_pipelined_step_timing,
     offline_time,
 )
 from sglang_simulator.simulation.sglang.meta_layout import (
@@ -226,7 +227,7 @@ class C_ModelRunnerHook(BaseHook):
                 forward_batch, self.simulation_num_proposed_drafts
             )
             coordinator = self.simulation_coordinator
-            load = StateManager.pop_hicache_l2_load_dur()
+            load, load_layers = StateManager.pop_hicache_l2_load_dur_and_layers()
             batches = coordinator.gather_batches(local_batch)
             stage_duration, hop_comm, error = None, 0.0, None
             stage_metrics_local: dict = {}
@@ -283,20 +284,22 @@ class C_ModelRunnerHook(BaseHook):
             )
             if self.simulation_mode == SimulationMode.BLOCKING:
                 now = launch_time
-                compute_start = coordinator.shared_compute_start(
-                    max(self.simulation_ready_at, now + load, upstream_ready_at)
-                )
+                sync_fn = coordinator.shared_compute_start
             else:
                 now = offline_time(self.simulation_ignore_cpu_overhead)
-                compute_start = max(
-                    self.simulation_ready_at, now + load, upstream_ready_at
-                )
-            # Transfers for this batch can run while an earlier forward is in flight.
-            # On PP stage r > 0, compute also waits for upstream activations + P2P hop.
-            load_ready_at = now + load
-            visible_load_start = max(now, self.simulation_ready_at, upstream_ready_at)
-            visible_load = max(load_ready_at - visible_load_start, 0.0)
-            self.simulation_ready_at = compute_start + stage_duration
+                sync_fn = None
+            # Transfers for this batch can overlap with an earlier forward and
+            # pipeline layer-by-layer with this batch's forward. On PP stage
+            # r > 0, compute also waits for upstream activations + P2P hop.
+            self.simulation_ready_at, visible_load = compute_pipelined_step_timing(
+                now=now,
+                prev_ready_at=self.simulation_ready_at,
+                upstream_ready_at=upstream_ready_at,
+                stage_duration=stage_duration,
+                load_duration=load,
+                load_layers=load_layers,
+                sync_fn=sync_fn,
+            )
 
             stage_predictor_metrics: tuple[dict, ...] = ()
             if pp_size > 1:
