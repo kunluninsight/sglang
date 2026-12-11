@@ -6,6 +6,7 @@ class StateManager:
     _global_clock: float = 0
     _current_inference_dur: float = 0
     _hicache_l2_load_dur: float = 0
+    _hicache_l2_load_layer_ids: set[int] = set()
     _hicache_l2_backup_dur: float = 0
     _hicache_l2_load_call_count: int = 0
     _hicache_l2_load_segment_count: int = 0
@@ -52,6 +53,7 @@ class StateManager:
         cls._current_inference_dur = 0
         cls._hicache_l2_backup_dur = 0
         cls._hicache_l2_load_dur = 0
+        cls._hicache_l2_load_layer_ids = set()
         cls._hicache_l2_load_call_count = 0
         cls._hicache_l2_load_segment_count = 0
         cls._hicache_l2_load_units = 0
@@ -70,8 +72,12 @@ class StateManager:
         return cls._iteration
 
     @classmethod
-    def inc_hicache_l2_load_dur(cls, dur: float) -> None:
+    def inc_hicache_l2_load_dur(
+        cls, dur: float, layer_id: Optional[int] = None
+    ) -> None:
         cls._hicache_l2_load_dur += dur
+        if layer_id is not None:
+            cls._hicache_l2_load_layer_ids.add(int(layer_id))
 
     @classmethod
     def inc_hicache_l2_load_stats(
@@ -94,7 +100,16 @@ class StateManager:
     def pop_hicache_l2_load_dur(cls) -> float:
         dur = cls._hicache_l2_load_dur
         cls._hicache_l2_load_dur = 0
+        cls._hicache_l2_load_layer_ids.clear()
         return dur
+
+    @classmethod
+    def pop_hicache_l2_load_dur_and_layers(cls) -> tuple[float, int]:
+        dur = cls._hicache_l2_load_dur
+        layers = len(cls._hicache_l2_load_layer_ids)
+        cls._hicache_l2_load_dur = 0
+        cls._hicache_l2_load_layer_ids.clear()
+        return dur, max(layers, 1)
 
     @classmethod
     def pop_hicache_l2_load_stats(cls) -> dict:

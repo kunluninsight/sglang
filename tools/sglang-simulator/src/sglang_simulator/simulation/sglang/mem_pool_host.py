@@ -189,6 +189,24 @@ def _transfer_segment_lengths(self, host_indices, device_indices) -> np.ndarray:
     return compute_contiguous_index_lengths(host_indices, device_indices)
 
 
+def _effective_transfer_chunks(
+    size_bytes: np.ndarray, io_backend: str
+) -> np.ndarray:
+    """Collapse contiguous segments into one launch for fused kernel backends.
+
+    Only io_backend == 'direct' issues a separate host-device DMA copy per
+    contiguous segment; kernel backends launch a single gather/scatter kernel
+    per layer regardless of index fragmentation.
+    """
+    if io_backend == "direct":
+        return size_bytes
+    return np.array([float(np.sum(size_bytes))], dtype=np.float64)
+
+
+def _is_unified_envelope_pool(pool) -> bool:
+    return hasattr(pool, "slot_page_size") and hasattr(pool, "_shared_backing")
+
+
 def _sim_load_to_device_per_layer(
     self,
     device_pool,
@@ -199,6 +217,10 @@ def _sim_load_to_device_per_layer(
     *,
     is_draft: bool = False,
 ) -> None:
+    # UnifiedPageEnvelopeHostPool packs all layers into one page envelope and
+    # transfers once when layer_id == 0.
+    if _is_unified_envelope_pool(self) and layer_id != 0:
+        return
     segment_lengths = _transfer_segment_lengths(self, host_indices, device_indices)
     if not len(segment_lengths):
         return
@@ -212,10 +234,13 @@ def _sim_load_to_device_per_layer(
         units=int(np.sum(segment_lengths)),
         bytes_=float(np.sum(size_bytes)),
     )
+    eff_chunks = _effective_transfer_chunks(size_bytes, io_backend)
     bandwidth = _transport_estimator().estimate_bandwidth(
-        size_bytes, TransportDirection.H2D
+        eff_chunks, TransportDirection.H2D
     )
-    StateManager.inc_hicache_l2_load_dur(float(np.sum(size_bytes / bandwidth)))
+    StateManager.inc_hicache_l2_load_dur(
+        float(np.sum(eff_chunks / bandwidth)), layer_id=layer_id
+    )
 
 
 def _sim_backup_from_device_all_layer(
@@ -228,10 +253,11 @@ def _sim_backup_from_device_all_layer(
     size_bytes = segment_lengths * get_transfer_size_per_unit(
         self, device_pool, host_indices
     )
+    eff_chunks = _effective_transfer_chunks(size_bytes, io_backend)
     bandwidth = _transport_estimator().estimate_bandwidth(
-        size_bytes, TransportDirection.D2H
+        eff_chunks, TransportDirection.D2H
     )
-    StateManager.inc_hicache_l2_backup_dur(float(np.sum(size_bytes / bandwidth)))
+    StateManager.inc_hicache_l2_backup_dur(float(np.sum(eff_chunks / bandwidth)))
 
 
 def _sim_get_data_page(self, index, flat: bool = True) -> torch.Tensor:
@@ -254,6 +280,14 @@ def _install_transport_methods(target) -> None:
     target.__init__ = wrapped_init
     target.load_to_device_per_layer = _sim_load_to_device_per_layer
     target.backup_from_device_all_layer = _sim_backup_from_device_all_layer
+    # L2TransferEngine calls *_physical directly; hook subclasses that override
+    # them instead of inheriting HostKVCache's delegating wrappers.
+    if "load_to_device_per_layer_physical" in target.__dict__:
+        target.load_to_device_per_layer_physical = _sim_load_to_device_per_layer
+    if "backup_from_device_all_layer_physical" in target.__dict__:
+        target.backup_from_device_all_layer_physical = (
+            _sim_backup_from_device_all_layer
+        )
     target.get_data_page = _sim_get_data_page
     target.set_from_flat_data_page = _sim_set_from_flat_data_page
 
