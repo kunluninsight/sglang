@@ -202,3 +202,57 @@ def test_paired_sender_bills_state_once_on_empty_tail(monkeypatch, split):
             active.send([0, 1], state_indices=None)
         active.send([], state_indices=[[0]])
     assert waves == ([(0.1, 0.2), (0.1, 0.8)] if split else [(0.1, 1.0)])
+
+
+def test_paired_zmq_concurrent_rooms_timeout_and_recovery(monkeypatch):
+    import zmq
+    from sglang_simulator.simulation.sglang import disaggregation as pd
+
+    from sglang.srt.utils.network import get_free_port
+
+    monkeypatch.setattr(pd, "_room_timeout", lambda: 0.4)
+    port = get_free_port()
+    server = pd._PrefillBootstrapServer("127.0.0.1", port)
+    endpoint = f"tcp://127.0.0.1:{port}"
+    prefill, decode = pd._connect(endpoint), pd._connect(endpoint)
+
+    def receive(peer):
+        assert peer.poll(2500, zmq.POLLIN)
+        return peer.recv_multipart()
+
+    try:
+        # The unmatched room must expire without blocking the other two.
+        prefill.send_multipart([b"P", b"unmatched"])
+        for room in (b"left", b"right"):
+            prefill.send_multipart([b"P", room])
+            decode.send_multipart([b"D", room])
+            for peer in (prefill, decode):
+                assert receive(peer) == [room, b"ok"]
+        decode.send_multipart([b"load", b"", b"\x02"])
+        for room in (b"right", b"left"):
+            prefill.send_multipart([b"wave", room, _WAVE_TIMES.pack(0.0, 0.005)])
+            for peer in (prefill, decode):
+                peer.send_multipart([b"finish", room])
+        assert {tuple(receive(prefill)) for _ in range(2)} == {
+            (b"left", b"ok"),
+            (b"right", b"ok"),
+        }
+        events = {b"left": [], b"right": []}
+        for _ in range(6):
+            room, status = receive(decode)
+            events[room].append(status)
+        assert all(seq == [b"on", b"off", b"ok"] for seq in events.values())
+        assert receive(prefill) == [b"unmatched", b"failed"]
+        decode.send_multipart([b"D", b"unmatched"])
+        assert receive(decode) == [b"unmatched", b"failed"]
+        for peer, role in ((prefill, b"P"), (decode, b"D")):
+            peer.send_multipart([role, b"next"])
+        for peer in (prefill, decode):
+            assert receive(peer) == [b"next", b"ok"]
+        prefill.send_multipart([b"abort", b"next"])
+        for peer in (prefill, decode):
+            assert receive(peer) == [b"next", b"failed"]
+    finally:
+        prefill.close(linger=0)
+        decode.close(linger=0)
+        server.shutdown()

@@ -178,8 +178,13 @@ class C_ModelRunnerHook(BaseHook):
 
             model = resolve_model_info(self.model_config)
             ConfigManager.set_model_info(model)
+            raw = ConfigManager._get_raw_config()
             scheduler_config = resolve_scheduler_config(
-                self.server_args, self.model_config
+                self.server_args,
+                self.model_config,
+                ais_overrides=raw.get("scheduler", {})
+                if raw.get("predictor", {}).get("name") == "aisimulate"
+                else None,
             )
             ConfigManager.set_scheduler_config(scheduler_config)
             self.simulation_num_proposed_drafts = scheduler_config.num_proposed_drafts
@@ -434,6 +439,25 @@ class C_ModelRunnerHook(BaseHook):
         target.init_cuda_graphs = wrapped_init_cuda_graphs
 
 
+def _folded_pool_config(kvc, resolve):
+    """Size deployment rows first, then expose logical tokens to the CPU pool."""
+    topology = getattr(kvc.server_args, "_simulator_parallel", None)
+    dcp = getattr(topology, "dcp_size", 1)
+    if dcp == 1:
+        return resolve()
+
+    from sglang.srt.runtime_context import get_parallel
+
+    # The scheduler and radix cache use an ordinary allocator. Restrict
+    # widening to the budget calculation so pages aren't widened twice.
+    with get_parallel().override(attn_dcp_size=dcp, dcp_size=dcp, dcp_enabled=True):
+        config = resolve()
+        config.max_total_num_tokens = kvc.logical_token_capacity(
+            max_total_num_tokens=config.max_total_num_tokens
+        )
+    return config
+
+
 class C_KVCacheConfiguratorHook(BaseHook):
     HOOK_CLASS_NAME = "KVCacheConfigurator"
     HOOK_MODULE_NAME = "sglang.srt.mem_cache.kv_cache_configurator"
@@ -527,7 +551,7 @@ class C_KVCacheConfiguratorHook(BaseHook):
             )
             return budget
 
-        def config_from_budget(self, budget_bytes, *, cap_tokens=None):
+        def deployment_budget(self, budget_bytes, *, cap_tokens=None):
             if budget_bytes is not None:
                 return original_from_budget(self, budget_bytes, cap_tokens=cap_tokens)
             from sglang.srt.model_executor.pool_configurator import (
@@ -543,6 +567,12 @@ class C_KVCacheConfiguratorHook(BaseHook):
             return create_memory_pool_configurator(
                 self
             ).calculate_pool_sizes_from_max_tokens(limit, get_schedule().page_size)
+
+        def config_from_budget(self, budget_bytes, *, cap_tokens=None):
+            return _folded_pool_config(
+                self,
+                lambda: deployment_budget(self, budget_bytes, cap_tokens=cap_tokens),
+            )
 
         def wrapped_build_kv(self, *args, **kwargs):
             with MetaFactories(payload_only=True):

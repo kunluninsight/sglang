@@ -381,3 +381,36 @@ def test_reject_parallel_options(options, error, message, monkeypatch):
     )
     with pytest.raises(error, match=message):
         simulation_server_args(args)
+
+
+@pytest.mark.parametrize(
+    "options,expected_cp,expected_dcp",
+    [
+        pytest.param({"tp_size": 4, "attn_cp_size": 4}, 4, 1, id="cp4"),
+        pytest.param({"tp_size": 4, "dcp_size": 2}, 1, 2, id="dcp2"),
+    ],
+)
+def test_collapse_cp_and_dcp_options(options, expected_cp, expected_dcp, monkeypatch):
+    from sglang_simulator.simulation.manager import ConfigManager
+    from sglang_simulator.simulation.sglang.hook_bootstrap import (
+        install_simulator_runtime_hooks,
+    )
+    from sglang_simulator.simulation.sglang.parallel import simulation_server_args
+
+    install_simulator_runtime_hooks()
+    from sglang.srt.server_args import ServerArgs
+
+    monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", "OFFLINE")
+    monkeypatch.setattr(ConfigManager, "_raw_config", {})
+    args = ServerArgs(
+        model_path=str(ASSETS / "qwen3-8b"),
+        device="cpu",
+        load_format="dummy",
+        **options,
+    )
+    resolved = simulation_server_args(args)
+    assert resolved.tp_size == 1
+    assert resolved.attn_cp_size == 1
+    assert resolved.dcp_size == 1
+    assert resolved._simulator_parallel.attn_cp_size == expected_cp
+    assert resolved._simulator_parallel.dcp_size == expected_dcp
