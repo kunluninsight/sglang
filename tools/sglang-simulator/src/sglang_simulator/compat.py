@@ -81,6 +81,11 @@ def _server_option(target, name):
     return getattr(target, name, None)
 
 
+def is_live_blocking_pd() -> bool:
+    """Opt into direct HTTP room handoff, without changing the two-pass runner."""
+    return os.getenv("SGLANG_SIMULATOR_PD_LIVE_BLOCKING") == "1"
+
+
 def validate_pd_simulation_mode() -> None:
     """The two-pass benchmark replays request timestamps on the OFFLINE clock."""
     from sglang_simulator.simulation.manager.env import Envs
@@ -88,7 +93,7 @@ def validate_pd_simulation_mode() -> None:
     if Envs.simulation_mode() != "OFFLINE":
         raise ValueError(
             "The two-pass PD benchmark requires OFFLINE mode. "
-            "For BLOCKING, launch PD workers behind sgl-router."
+            "For BLOCKING, use sgl-router or launch direct 1P1D workers with SGLANG_SIMULATOR_PD_LIVE_BLOCKING=1."
         )
 
 

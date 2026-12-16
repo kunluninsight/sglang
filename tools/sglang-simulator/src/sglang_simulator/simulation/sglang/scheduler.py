@@ -7,7 +7,10 @@ from dataclasses import asdict
 from functools import partial
 from typing import Any
 
-from sglang_simulator.compat import validate_simulator_server_args
+from sglang_simulator.compat import (
+    is_live_blocking_pd,
+    validate_simulator_server_args,
+)
 from sglang_simulator.hook import (
     BaseHook,
     is_class_hook_matched,
@@ -19,6 +22,7 @@ from sglang_simulator.simulation.sglang.forward_timing import (
     SIM_PP_TIMING_KEY,
     ForwardTiming,
 )
+from sglang_simulator.simulation.sglang.kv_waves import extract_kv_layout
 from sglang_simulator.simulation.sglang.parallel import is_pp_rank_zero
 from sglang_simulator.simulation.sglang.req_stats_manager import request_stats_manager
 from sglang_simulator.simulation.sglang.speculative import (
@@ -370,6 +374,7 @@ class C_SchedulerHook(BaseHook):
             target, "_pp_make_skip_output_result", None
         )
         original_pp_result_done_event = getattr(target, "_pp_result_done_event", None)
+        live_blocking_pd = not offline and is_live_blocking_pd()
 
         def wrapped_init(self, *args, **kwargs):
             logger.info(simulation_mode_log_message(C_SchedulerHook.SIM_MODE))
@@ -402,6 +407,58 @@ class C_SchedulerHook(BaseHook):
 
                 self.output_streamer.spec_algorithm = SpeculativeAlgorithm.EAGLE
             validate_required_class_hooks()
+            self.sim_prefill_stage = None
+            if self.server_args.disaggregation_mode == "prefill":
+                queue = self.disagg_prefill_bootstrap_queue
+                kv_args = queue.kv_manager.kv_args
+                kv_pool = getattr(queue, "token_to_kv_pool", None)
+                if kv_pool is None:
+                    allocator = getattr(self, "token_to_kv_pool_allocator", None)
+                    kv_pool = (
+                        allocator.get_kvcache()
+                        if allocator is not None and hasattr(allocator, "get_kvcache")
+                        else getattr(self, "token_to_kv_pool", None)
+                    )
+                layout = extract_kv_layout(
+                    kv_args,
+                    self.chunked_prefill_size,
+                    kv_pool=kv_pool,
+                    draft_kv_ring=getattr(queue, "draft_kv_ring", None),
+                    corrector_context=getattr(queue, "corrector_context", None),
+                )
+                if live_blocking_pd and parallel.attn_tp_rank == 0:
+                    from sglang_simulator.simulation.sglang.live_pd import PrefillStage
+
+                    args = self.server_args
+                    self.sim_prefill_stage = PrefillStage(
+                        layout,
+                        args.disaggregation_bootstrap_port,
+                        host=args.host,
+                        rank=parallel.pp_rank,
+                        size=parallel.pp_size,
+                        dist_init_addr=args.dist_init_addr,
+                        node_rank=args.node_rank,
+                    )
+                elif offline and parallel.pp_size > 1:
+                    # Only PP0 writes the offline metrics. Keep layouts separate
+                    # because the largest state and KV slice may be on different stages.
+                    layout = dict(
+                        layout,
+                        stage_layouts=parallel.pp_group.all_gather_object(layout),
+                    )
+                elif not offline and not live_blocking_pd:
+                    manager = self.disagg_prefill_bootstrap_queue.kv_manager
+                    manager.set_stage_layout(layout, parallel)
+
+                C_SchedulerHook.KV_LAYOUT = layout
+                logger.info(
+                    "PD Prefill KV_LAYOUT: bytes_per_token=%.1f, "
+                    "state_bytes_per_request=%d (%.2f MiB), page_size=%d",
+                    layout["bytes_per_token"],
+                    layout.get("state_bytes_per_request", 0),
+                    layout.get("state_bytes_per_request", 0) / (1024 * 1024),
+                    layout["page_size"],
+                )
             if not offline:
                 return
             if original_recv_requests is None and not is_class_hook_matched(
@@ -412,13 +469,53 @@ class C_SchedulerHook(BaseHook):
                     "simulator must be adapted to this SGLang revision."
                 )
 
-            if self.server_args.disaggregation_mode == "prefill":
-                kv_args = self.disagg_prefill_bootstrap_queue.kv_manager.kv_args
-                C_SchedulerHook.KV_LAYOUT = {
-                    "page_size": kv_args.page_size,
-                    "bytes_per_token": sum(kv_args.kv_item_lens) / kv_args.page_size,
-                    "chunked_prefill_size": self.chunked_prefill_size,
+        def wrapped_blocking_run_batch(self, batch, pp_proxy_tensors=None):
+            stage = self.sim_prefill_stage
+            if stage is None or batch is None or not batch.forward_mode.is_extend():
+                return run_speculative_batch(self, batch, pp_proxy_tensors)
+
+            # All PP stages use PP0's bootstrap origin, including cached prefixes.
+            created_key = "__sglang_sim_pd_created__"
+            if stage.rank:
+                created = pp_proxy_tensors.tensors[created_key]
+                for req in batch.reqs:
+                    req._sim_created_wall_s = created[req.rid]
+            before = {req.rid: req.start_send_idx for req in batch.reqs}
+            result = run_speculative_batch(self, batch, pp_proxy_tensors)
+            result.simulation_prefill_ends = {
+                req.rid: req.extend_end for req in batch.reqs
+            }
+            if stage.rank + 1 < stage.size:
+                result.pp_hidden_states_proxy_tensors.tensors[created_key] = {
+                    req.rid: req._sim_created_wall_s for req in batch.reqs
                 }
+            now = time.time()
+            for req in batch.reqs:
+                if before[req.rid] < req.start_send_idx <= req.cached_tokens:
+                    stage.advance(req, req.start_send_idx, now)
+            return result
+
+        def process_direct_result(self, batch, result, *args, **kwargs):
+            ret = process_timed_result(self, batch, result, *args, **kwargs)
+            stage = self.sim_prefill_stage
+            if stage is None or batch is None or not batch.reqs:
+                return ret
+            ends = getattr(result, "simulation_prefill_ends", None)
+            now = time.time()
+            for req in batch.reqs:
+                if req.output_ids:
+                    stage.advance(req, len(req.origin_input_ids), now, final=True)
+                elif ends is not None and req.rid in ends:
+                    stage.advance(req, ends[req.rid], now)
+            return ret
+
+        def on_prefill_failure(release):
+            def wrapped(self, req, *args, **kwargs):
+                if self.sim_prefill_stage is not None:
+                    self.sim_prefill_stage.abort(req)
+                return release(self, req, *args, **kwargs)
+
+            return wrapped
 
         def process_timed_result(self, batch, result, *args, **kwargs):
             if (
@@ -563,6 +660,9 @@ class C_SchedulerHook(BaseHook):
                 md.simulation_reserved_drafts = result.simulation_reserved_drafts
             if md is not None and stage_timing is not None:
                 md._sim_pp_stage_timing = stage_timing
+                md._sim_pp_prefill_ends = getattr(
+                    result, "simulation_prefill_ends", None
+                )
                 if offline:
                     md._sim_pp_preprocess = getattr(
                         result,
@@ -573,9 +673,6 @@ class C_SchedulerHook(BaseHook):
                         result,
                         "simulation_l2_stats",
                         StateManager.pop_hicache_l2_load_stats(),
-                    )
-                    md._sim_pp_prefill_ends = getattr(
-                        result, "simulation_prefill_ends", None
                     )
             return result, event
 
@@ -620,6 +717,9 @@ class C_SchedulerHook(BaseHook):
                 output_result.simulation_timing = timing
                 if mb_metadata is not None:
                     mb_metadata._sim_pp_output_timing = timing
+                    prefill_ends = getattr(mb_metadata, "_sim_pp_prefill_ends", None)
+                    if prefill_ends is not None:
+                        output_result.simulation_prefill_ends = prefill_ends
                     if offline:
                         output_result.simulation_preprocess = getattr(
                             mb_metadata, "_sim_pp_preprocess", 0.0
@@ -629,11 +729,6 @@ class C_SchedulerHook(BaseHook):
                             "_sim_pp_l2_stats",
                             StateManager.pop_hicache_l2_load_stats(),
                         )
-                        prefill_ends = getattr(
-                            mb_metadata, "_sim_pp_prefill_ends", None
-                        )
-                        if prefill_ends is not None:
-                            output_result.simulation_prefill_ends = prefill_ends
             return output_result
 
         def wrapped_pp_make_skip_output_result(self, batch, mb_metadata):
@@ -647,6 +742,10 @@ class C_SchedulerHook(BaseHook):
             )
             if stage_timing is not None:
                 batch_result.simulation_timing = stage_timing
+                if getattr(mb_metadata, "_sim_pp_prefill_ends", None) is not None:
+                    batch_result.simulation_prefill_ends = (
+                        mb_metadata._sim_pp_prefill_ends
+                    )
                 if offline:
                     batch_result.simulation_preprocess = getattr(
                         mb_metadata, "_sim_pp_preprocess", 0.0
@@ -678,6 +777,13 @@ class C_SchedulerHook(BaseHook):
 
         target.__init__ = wrapped_init
         target.process_batch_result = process_timed_result
+        if live_blocking_pd:
+            target.process_batch_result = process_direct_result
+            target.run_batch = wrapped_blocking_run_batch
+            # Bootstrap and transfer failures can retire without sender.abort().
+            for name in ("release_prefill_sender", "_release_failed_transfer_req"):
+                if hasattr(target, name):
+                    setattr(target, name, on_prefill_failure(getattr(target, name)))
         if original_pp_launch_batch is not None:
             target._pp_launch_batch = wrapped_pp_launch_batch
         if original_pp_prepare_tensor_dict is not None:
@@ -695,10 +801,10 @@ class C_SchedulerHook(BaseHook):
         if not offline:
             return
 
+        original_run_batch = target.run_batch
         original_prefetch_kvcache = target._prefetch_kvcache
         original_get_new_batch_prefill = target.get_new_batch_prefill
         original_get_new_prebuilt_batch = target.get_new_prebuilt_batch
-        original_run_batch = target.run_batch
         original_init_request_dispatcher = target.init_request_dispatcher
 
         def wrapped_recv_requests(self, *args, **kwargs) -> list:

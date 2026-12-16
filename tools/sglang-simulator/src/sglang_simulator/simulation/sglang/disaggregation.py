@@ -10,14 +10,20 @@ import os
 import struct
 import threading
 import time
+import weakref
 from collections import OrderedDict, deque
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 
 import zmq
+from sglang_simulator.compat import is_live_blocking_pd
 from sglang_simulator.hook import BaseHook
 from sglang_simulator.simulation.manager.env import Envs
 from sglang_simulator.simulation.manager.state import StateManager
+from sglang_simulator.simulation.sglang.kv_waves import (
+    compute_request_state_bytes,
+    page_aligned_wave_nbytes,
+)
 
 # Fixed latency and uncontended data time, in seconds.
 _WAVE_TIMES = struct.Struct("!dd")
@@ -385,17 +391,19 @@ class _RoomConnection:
         self.send(b"abort", room)
 
 
-def _full_model_page_bytes(kv_item_lens, pp_rank: int, pp_size: int) -> int:
-    local_page_bytes = sum(kv_item_lens)
-    if pp_size <= 1:
-        return local_page_bytes
-    from sglang_simulator.simulation.manager import ConfigManager
-    from sglang_simulator.time_predictor.base import stage_layer_weight
-
-    model_info = ConfigManager.get_model_info()
-    num_layers = model_info.num_hidden_layers if model_info is not None else None
-    stage_weight = stage_layer_weight(num_layers, pp_rank, pp_size)
-    return round(local_page_bytes / stage_weight)
+def _pp_wave_bytes(layouts, pages, input_length, final):
+    """Stages share page counts. The largest *combined* KV and state payload wins."""
+    return max(
+        page_aligned_wave_nbytes(
+            pages * layout["page_size"],
+            page_size=layout["page_size"],
+            bytes_per_token=layout["bytes_per_token"],
+            extra_bytes=compute_request_state_bytes(layout, input_length)
+            if final
+            else 0,
+        )
+        for layout in layouts
+    )
 
 
 def _wall_clock_endpoints(fake_sender, fake_receiver):
@@ -475,12 +483,14 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
             )
             self.wave_index = 0
             self.estimator = mgr.estimator
-            parallel = get_parallel()
-            self.page_bytes = _full_model_page_bytes(
-                kv_item_lens=mgr.kv_args.kv_item_lens,
-                pp_rank=parallel.pp_rank,
-                pp_size=parallel.pp_size,
-            )
+            self.kv_mgr = mgr
+            self.state_billed = False
+            self.sent_tokens = 0
+            self.num_pages = None
+
+        def init(self, num_kv_indices, aux_index=None):
+            super().init(num_kv_indices, aux_index)
+            self.num_pages = num_kv_indices
 
         def clear(self):
             super().clear()
@@ -492,10 +502,32 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
             if self.estimator:
                 self.estimator.finish_request(str(self.bootstrap_room))
 
-        def send(self, kv_indices, *args, **kwargs):
-            super().send(kv_indices, *args, **kwargs)
+        def send(self, kv_indices, state_indices=None, num_kv_tokens=None, **kwargs):
+            super().send(kv_indices, state_indices, num_kv_tokens)
+
             if self.estimator is not None and self.connection is not None:
-                nbytes = len(kv_indices) * self.page_bytes
+                layouts = self.kv_mgr.stage_layouts
+                if not layouts:
+                    return
+                pages = len(kv_indices)
+                # Fake Decode has no radix hits, so sent tokens span the prompt.
+                self.sent_tokens += (
+                    num_kv_tokens
+                    if num_kv_tokens is not None
+                    else pages * layouts[0]["page_size"]
+                )
+                if self.num_pages is not None:
+                    self.num_pages -= pages
+                # Native Prefill can send a metadata-only tail after the last page.
+                final = not self.state_billed and (
+                    (state_indices is not None and len(state_indices) > 0)
+                    or (self.num_pages is not None and self.num_pages <= 0)
+                )
+                nbytes = _pp_wave_bytes(layouts, pages, self.sent_tokens, final)
+                if final:
+                    self.state_billed = True
+                if nbytes == 0:
+                    return
                 work = nbytes / self.estimator.bandwidth + self.estimator.est_excursion(
                     nbytes, str(self.bootstrap_room), self.wave_index
                 )
@@ -550,7 +582,9 @@ def install_transport_hooks():
     from sglang.srt.distributed.device_communicators import mooncake_transfer_engine
 
     blocking = Envs.simulation_mode() == "BLOCKING"
-    if blocking:
+    direct = blocking and is_live_blocking_pd()
+    paired = blocking and not direct
+    if paired:
         from sglang_simulator.simulation.manager import ConfigManager
         from sglang_simulator.simulation.sglang.kv_transfer import KVTransferEstimator
 
@@ -574,7 +608,7 @@ def install_transport_hooks():
         utils.TransferBackend.FAKE, utils.KVClassType.MANAGER
     )
 
-    if blocking:
+    if paired:
         sender, receiver = _wall_clock_endpoints(
             original_get_kv_class(utils.TransferBackend.FAKE, utils.KVClassType.SENDER),
             original_get_kv_class(
@@ -594,10 +628,12 @@ def install_transport_hooks():
                     "PD simulation requires decode allocation policy 'early'"
                 )
             super().__init__(args, disaggregation_mode, server_args, is_mla_backend)
-            if blocking:
+            self.is_mla_backend = bool(is_mla_backend)
+            if paired:
                 self.connections = {}
                 if disaggregation_mode.value == "prefill":
                     self.estimator = None
+                    self.stage_layouts = ()
                     config = ConfigManager.get_kv_transfer_config()
                     if config:
                         nominal = (
@@ -607,27 +643,72 @@ def install_transport_hooks():
                             config, nominal * 1e9 if nominal else None
                         )
 
+        def set_stage_layout(self, layout, parallel):
+            if self.estimator is None:
+                return
+            # Once at initialization. Per-chunk collectives would stall the pipeline.
+            self.stage_layouts = (
+                (layout,)
+                if parallel.pp_size == 1
+                else parallel.pp_group.all_gather_object(layout)
+            )
+
+    def _patch_sender_send(sender_cls):
+        if (
+            isinstance(sender_cls, type)
+            and hasattr(sender_cls, "send")
+            and not getattr(sender_cls, "_sim_send_patched", False)
+        ):
+            orig_send = sender_cls.send
+
+            def wrapped_send(
+                self,
+                kv_indices,
+                state_indices=None,
+                num_kv_tokens=None,
+                **kwargs,
+            ):
+                return orig_send(
+                    self,
+                    kv_indices,
+                    state_indices=state_indices,
+                    num_kv_tokens=num_kv_tokens,
+                )
+
+            sender_cls.send = wrapped_send
+            sender_cls._sim_send_patched = True
+        return sender_cls
+
     # The fake manager and KV layout are shared. Only live, paired requests
     # need endpoints that gate completion on the wall-clock link model.
     classes = {
         utils.KVClassType.MANAGER: SimulationKVManager,
-        utils.KVClassType.BOOTSTRAP_SERVER: _PrefillBootstrapServer
-        if blocking
-        else _FakeBootstrapServer,
+        utils.KVClassType.BOOTSTRAP_SERVER: (
+            _PrefillBootstrapServer if paired else _FakeBootstrapServer
+        ),
     }
-    if blocking:
+    if direct:
+        from sglang_simulator.simulation.sglang.live_pd import (
+            _SimulationBootstrapServer,
+        )
+
+        classes[utils.KVClassType.BOOTSTRAP_SERVER] = _SimulationBootstrapServer
+    if paired:
         classes[utils.KVClassType.RECEIVER] = receiver
 
     def simulated_kv_class(transfer_backend, class_type):
         if (
-            blocking
+            paired
             and class_type == utils.KVClassType.SENDER
             and transfer_backend != utils.TransferBackend.FAKE
         ):
             return sender
         if class_type in classes:
             return classes[class_type]
-        return original_get_kv_class(utils.TransferBackend.FAKE, class_type)
+        cls = original_get_kv_class(utils.TransferBackend.FAKE, class_type)
+        return (
+            _patch_sender_send(cls) if class_type == utils.KVClassType.SENDER else cls
+        )
 
     def maybe_init_engine(*, gpu_id):
         from sglang.srt.runtime_context import get_disagg
@@ -640,7 +721,7 @@ def install_transport_hooks():
     mooncake_transfer_engine.maybe_init_shared_mooncake_transfer_engine = (
         maybe_init_engine
     )
-    if blocking:
+    if paired:
         # Import after installing get_kv_class: this module captures the selector.
         from sglang.srt.managers import disagg_service
 
@@ -664,14 +745,15 @@ class C_PrefillBootstrapQueueHook(BaseHook):
 
     @classmethod
     def hook(cls, target) -> None:
-        if Envs.simulation_mode() == "BLOCKING":
-            # Native sender selection keeps warmup and unpaired requests local.
+        if Envs.simulation_mode() == "BLOCKING" and not is_live_blocking_pd():
             return
         original_create_sender = target.create_sender
 
         def wrapped_create_sender(self, req, *args, **kwargs):
             from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
 
+            if getattr(req, "_sim_created_wall_s", None) is None:
+                req._sim_created_wall_s = time.time()
             # Scoped to sender selection: the request keeps being scheduled.
             original_host = req.bootstrap_host
             req.bootstrap_host = FAKE_BOOTSTRAP_HOST
@@ -681,7 +763,24 @@ class C_PrefillBootstrapQueueHook(BaseHook):
                 req.bootstrap_host = original_host
             if req.disagg_kv_sender is not None:
                 # Simulated queueing is not paced by the fake sender's wall clock.
-                req.disagg_kv_sender.waiting_timeout = float("inf")
+                sender = req.disagg_kv_sender
+                sender.waiting_timeout = float("inf")
+                stage = getattr(
+                    getattr(self, "scheduler", None), "sim_prefill_stage", None
+                )
+                if stage is not None:
+                    # Some cancellations abort the sender directly. Don't keep
+                    # a retiring request (and its KV buffers) alive via a cycle.
+                    req_ref = weakref.ref(req)
+                    abort_ref = weakref.WeakMethod(sender.abort)
+
+                    def abort():
+                        if (current := req_ref()) is not None:
+                            stage.abort(current)
+                        if (native_abort := abort_ref()) is not None:
+                            native_abort()
+
+                    sender.abort = abort
             return created
 
         target.create_sender = wrapped_create_sender
@@ -697,20 +796,33 @@ class C_DecodeReceiverHook(BaseHook):
     @classmethod
     def hook(cls, target) -> None:
         blocking = Envs.simulation_mode() == "BLOCKING"
+        direct = blocking and is_live_blocking_pd()
         original_add = target.add
 
         def wrapped_add(self, req, *args, **kwargs):
             from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
 
-            if not blocking or req.bootstrap_host is None:
-                req.bootstrap_host = FAKE_BOOTSTRAP_HOST
+            if not direct:
+                if not blocking or req.bootstrap_host is None:
+                    req.bootstrap_host = FAKE_BOOTSTRAP_HOST
+                return original_add(self, req, *args, **kwargs)
+            # Preserve the real bootstrap peer for live BLOCKING 1P1D coordination
+            # before selecting SGLang's FakeKVReceiver transport.
+            if (
+                req.bootstrap_host
+                and req.bootstrap_host != FAKE_BOOTSTRAP_HOST
+                and getattr(req, "bootstrap_port", None) is not None
+            ):
+                req._sim_bootstrap_host = req.bootstrap_host
+                req._sim_bootstrap_port = int(req.bootstrap_port)
+            req.bootstrap_host = FAKE_BOOTSTRAP_HOST
             return original_add(self, req, *args, **kwargs)
 
         target.add = wrapped_add
 
 
 class C_DecodeTransferQueueHook(BaseHook):
-    """Gate fake KV completion on the simulator clock."""
+    """Gate fake KV completion on the simulator clock (OFFLINE or live BLOCKING)."""
 
     HOOK_CLASS_NAME = "DecodeTransferQueue"
     HOOK_MODULE_NAME = "sglang.srt.disaggregation.decode"
@@ -718,22 +830,30 @@ class C_DecodeTransferQueueHook(BaseHook):
 
     @classmethod
     def hook(cls, target) -> None:
-        if Envs.simulation_mode() == "BLOCKING":
-            # The live receiver gates its native poll on the bootstrap room.
+        if Envs.simulation_mode() == "BLOCKING" and not is_live_blocking_pd():
+            # Standalone fake decode receives immediately through SGLang's fake backend.
             return
+        blocking = Envs.simulation_mode() == "BLOCKING"
+        if blocking:
+            from sglang_simulator.simulation.sglang.live_pd import gate_decode
         original_poll_with_metadata_gate = target._poll_with_metadata_gate
         original_poll_with_staging = target._poll_with_staging
 
         def _gate_polls(polls, decode_reqs):
             from sglang.srt.disaggregation.base.conn import KVPoll
 
-            now = StateManager.get_global_clock()
+            now = time.time() if blocking else StateManager.get_global_clock()
             for index, (poll, decode_req) in enumerate(zip(polls, decode_reqs)):
-                rid = decode_req.req.rid
+                req = decode_req.req
+                if blocking:
+                    polls[index] = gate_decode(req, poll, now)
+                    continue
+
+                rid = req.rid
                 done = StateManager.get_pending_transfer_completion(rid)
                 if done is None:
                     # ReqList moves requests in directly; register the completion time on first poll.
-                    custom = decode_req.req.sampling_params.custom_params or {}
+                    custom = req.sampling_params.custom_params or {}
                     simulation = custom.get("simulation") or {}
                     done = max(
                         now,

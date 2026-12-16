@@ -526,6 +526,36 @@ as transfers start or finish. The fixed per-send latency consumes no bandwidth.
 Transfers with disjoint endpoints proceed independently. With an empty transfer
 config, BLOCKING still waits for Prefill to finish.
 
+### Direct BLOCKING 1P1D
+
+For a single Prefill and Decode pair, set both
+`SGLANG_SIMULATOR_OUTPUT_MODE=BLOCKING` and
+`SGLANG_SIMULATOR_PD_LIVE_BLOCKING=1` on both workers. Use a fresh
+`bootstrap_room` for each request. Send matching prompts concurrently to
+both `/generate` endpoints with the same room, Prefill `bootstrap_host` and
+`bootstrap_port`. Read the output tokens from Decode. The
+[CPU example and regression tests](test/test_simulation_pd_blocking.py)
+exercise a PP2 Prefill and TP2 Decode with two requests sharing a prefix.
+
+This opt-in mode uses HTTP on the Prefill bootstrap port. Each Prefill stage
+reports its transfer deadline. Decode waits for all stages and the last
+deadline. Keep clocks synchronized across hosts. Each stage models one serial
+link, independent of the other stages. PP0 supplies the shared bootstrap
+start time. Uncached chunks become eligible when the scheduler processes
+the completed PP step. This approximates early stages that could send
+before the last stage finishes. Direct mode and the default router
+transport use different protocols and cannot share a bootstrap port.
+
+The registry holds up to 10,000 rooms. It evicts the oldest previously read
+room first. A read does not guarantee delivery, so it keeps the last 10,000
+evictions and aborts as failures for Decode retries. Prefill publishes both
+deadlines and aborts in the background with up to 30 seconds of retries for
+transient errors. Decode polls in batches and returns
+a transfer failure after `SGLANG_SIMULATOR_PD_WAIT_TIMEOUT_S` (default 600
+seconds, finite and positive, read when the wait starts).
+Warmup and standalone fake requests need no peer. Leave the opt-in
+variable unset for the default router transport.
+
 ### OFFLINE two-pass benchmark
 
 [`PDDisaggBenchmarkRunner`](../../benchmark/simulator/pd_bench_runner.py) runs
@@ -663,11 +693,29 @@ Requirements:
   managers, senders and receivers inside the simulation process only and never
   initializes a Mooncake engine, so CPU PD simulation needs neither Mooncake nor
   GPU drivers.
+- With the default BLOCKING transport the attention TP leader on PP stage
+  zero owns the room handshake. Prefill stages exchange their KV and state
+  layouts once at scheduler startup. The link model uses
+  the largest stage payload for each wave, assuming equal page counts,
+  simultaneous readiness and independent links of equal bandwidth. Staggered
+  release times and shared bandwidth across PP stages are outside this model.
 - Only the default `disaggregation_decode_allocation_policy="early"` is
   supported; deferred allocation and bootstrap notification of
   `prefill_complete` are not modelled and raise an error.
 - The decode instance always uses the `fake` backend, so decode radix cache is
   unavailable and the whole prompt is transferred.
+
+The simulator sizes transfers from per-stage `KVArgs.kv_item_lens` and
+`state_item_lens`. Page-indexed states scale with the number of pages.
+Per-request state (including Mamba), page-aligned sliding windows and the
+live rows of compressed DSA tails travel once on the final wave without a
+second fixed latency. Unified SWA rings use the live token window. Draft and
+corrector rings send a full block when paged, otherwise the source rank's
+window rows. The estimate assumes matching DCP ownership on Decode.
+Unknown state types and rings missing metadata are logged and recorded in
+`unmodeled_state_types` and contribute no estimated bytes. OFFLINE and
+direct BLOCKING use the same page boundaries and merge early chunks until
+bootstrap completes. The default router transport follows native sends.
 
 Configure the transfer model with `kv_transfer_config` in the simulator
 configuration:

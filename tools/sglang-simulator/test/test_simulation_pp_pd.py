@@ -1,53 +1,33 @@
-"""Focused unit tests for PP>1 BLOCKING disaggregation handoff and page bytes."""
+"""BLOCKING PD uses one PP control peer and the slowest stage's KV bytes."""
 
 from types import SimpleNamespace
 
-from sglang_simulator.simulation.manager import ConfigManager
+import pytest
 from sglang_simulator.simulation.sglang.disaggregation import (
-    _full_model_page_bytes,
+    _WAVE_TIMES,
+    _pp_wave_bytes,
     _wall_clock_endpoints,
 )
-from sglang_simulator.spec import ModelInfo
 
 
-def test_pp_full_model_page_bytes(monkeypatch):
-    kv_item_lens = [4096, 4096]
-
-    # Single stage preserves exact local byte size.
-    assert (
-        _full_model_page_bytes(kv_item_lens=kv_item_lens, pp_rank=0, pp_size=1) == 8192
-    )
-
-    # Even 60-layer PP=2 scales stage 0 (30 layers) by 2x.
-    monkeypatch.setattr(
-        ConfigManager,
-        "get_model_info",
-        classmethod(
-            lambda cls: ModelInfo(
-                model_path="stub", num_hidden_layers=60, hidden_size=8192
-            )
-        ),
-    )
-    assert (
-        _full_model_page_bytes(kv_item_lens=kv_item_lens, pp_rank=0, pp_size=2) == 16384
-    )
-
-    # Uneven 94-layer PP=4 (23, 23, 24, 24) scales stage 0 by 94/23.
-    monkeypatch.setattr(
-        ConfigManager,
-        "get_model_info",
-        classmethod(
-            lambda cls: ModelInfo(
-                model_path="stub", num_hidden_layers=94, hidden_size=8192
-            )
-        ),
-    )
-    assert _full_model_page_bytes(
-        kv_item_lens=kv_item_lens, pp_rank=0, pp_size=4
-    ) == round(8192 / (23 / 94))
+def test_single_stage_page_bytes():
+    layout = {"page_size": 64, "bytes_per_token": 128}
+    assert _pp_wave_bytes([layout], 1, 64, True) == 8192
 
 
-def test_blocking_pd_handoff_gates_on_pp_rank_zero(monkeypatch):
+def test_stage_state_is_combined_before_selecting_bottleneck():
+    layouts = [
+        {"page_size": 8, "bytes_per_token": 10},
+        {"page_size": 8, "bytes_per_token": 5, "state_bytes_per_request": 70},
+    ]
+    assert _pp_wave_bytes(layouts, 1, 8, False) == 80
+    assert _pp_wave_bytes(layouts, 1, 10, True) == 110
+
+
+@pytest.mark.parametrize(
+    "sizes, expected_ms", [((10, 10), 10), ((10, 30), 30), ((30, 10), 30)]
+)
+def test_blocking_pd_handoff_gates_on_pp_rank_zero(monkeypatch, sizes, expected_ms):
     from sglang.srt.disaggregation.base.conn import KVPoll
     from sglang.srt.runtime_context import get_parallel
 
@@ -90,22 +70,14 @@ def test_blocking_pd_handoff_gates_on_pp_rank_zero(monkeypatch):
         "sglang_simulator.simulation.sglang.disaggregation._RoomConnection",
         _FakeConnection,
     )
-    monkeypatch.setattr(
-        ConfigManager,
-        "get_model_info",
-        classmethod(
-            lambda cls: ModelInfo(
-                model_path="stub", num_hidden_layers=60, hidden_size=8192
-            )
-        ),
-    )
 
+    layouts = [dict(page_size=1, bytes_per_token=size * 10**6) for size in sizes]
     sender_cls, create_receiver = _wall_clock_endpoints(
         _FakeSenderBase, _FakeReceiverBase
     )
 
     class _StubEstimator:
-        alpha = 0.001
+        alpha = 0.0
         bandwidth = 1e9
 
         def est_excursion(self, nbytes, room, wave_index):
@@ -117,14 +89,17 @@ def test_blocking_pd_handoff_gates_on_pp_rank_zero(monkeypatch):
     mgr = SimpleNamespace(
         connections={},
         estimator=_StubEstimator(),
-        kv_args=SimpleNamespace(kv_item_lens=[2048, 2048]),
+        stage_layouts=layouts,
     )
 
-    # PP rank 0 opens the connection and scales page_bytes to full-model size.
+    # PP rank 0 opens the connection and sends timing for the heaviest stage.
     with get_parallel().override(attn_tp_rank=0, pp_rank=0, pp_size=2):
         s0 = sender_cls(mgr, "127.0.0.1:8998", 101)
         assert s0.connection is not None
-        assert s0.page_bytes == 8192
+        s0.send([0])
+        ((op, _, payload),) = s0.connection.sent
+        assert op == b"wave"
+        assert _WAVE_TIMES.unpack(payload) == pytest.approx((0, expected_ms / 1000))
         r0 = create_receiver(mgr, "127.0.0.1:8998", 101)
         assert r0.connection is not None
     assert len(created_connections) == 1
@@ -133,7 +108,7 @@ def test_blocking_pd_handoff_gates_on_pp_rank_zero(monkeypatch):
     mgr_rank1 = SimpleNamespace(
         connections={},
         estimator=_StubEstimator(),
-        kv_args=SimpleNamespace(kv_item_lens=[2048, 2048]),
+        stage_layouts=layouts,
     )
     with get_parallel().override(attn_tp_rank=0, pp_rank=1, pp_size=2):
         s1 = sender_cls(mgr_rank1, "127.0.0.1:8998", 101)
@@ -143,3 +118,87 @@ def test_blocking_pd_handoff_gates_on_pp_rank_zero(monkeypatch):
         assert r1.connection is None
         assert r1.handoff() == KVPoll.Success
     assert len(created_connections) == 1
+
+
+def test_offline_uses_whole_stage_payload_for_each_wave():
+    from sglang_simulator.simulation.sglang.kv_waves import (
+        PrefillChunk,
+        resolve_wave_options,
+        waves_from_chunks,
+    )
+
+    kv = dict(page_size=8, bytes_per_token=10, chunked_prefill_size=8)
+    state = dict(kv, bytes_per_token=5, state_bytes_per_request=70)
+    options = resolve_wave_options({}, **kv, stage_layouts=[kv, state])
+    waves = waves_from_chunks(
+        [PrefillChunk(1, 8), PrefillChunk(2, 10)],
+        req_id="heterogeneous",
+        created_time=0,
+        input_length=10,
+        options=options,
+    )
+    assert [(w.tokens, w.nbytes) for w in waves] == [(8, 80), (2, 110)]
+
+
+def test_state_only_stage_skips_empty_intermediate_sends():
+    from sglang_simulator.simulation.sglang.kv_waves import (
+        PrefillChunk,
+        resolve_wave_options,
+        waves_from_chunks,
+    )
+
+    options = resolve_wave_options(
+        {},
+        page_size=8,
+        bytes_per_token=0,
+        state_bytes_per_request=100,
+        chunked_prefill_size=8,
+    )
+    waves = waves_from_chunks(
+        [PrefillChunk(1, 8), PrefillChunk(2, 10)],
+        req_id="state",
+        created_time=0,
+        input_length=10,
+        options=options,
+    )
+    assert [(w.wave_index, w.emit, w.nbytes) for w in waves] == [(0, 2, 100)]
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_paired_sender_bills_state_once_on_empty_tail(monkeypatch, split):
+    from sglang.srt.disaggregation.fake.conn import FakeKVSender
+    from sglang.srt.runtime_context import get_parallel
+
+    waves = []
+
+    def send(op, room, payload):
+        waves.append(_WAVE_TIMES.unpack(payload))
+        return True
+
+    monkeypatch.setattr(
+        "sglang_simulator.simulation.sglang.disaggregation._RoomConnection",
+        lambda *a, **kw: SimpleNamespace(send=send),
+    )
+    mgr = SimpleNamespace(
+        connections={},
+        stage_layouts=(),
+        estimator=SimpleNamespace(alpha=0.1, bandwidth=100, est_excursion=lambda *a: 0),
+    )
+    sender, _ = _wall_clock_endpoints(FakeKVSender, object)
+    with get_parallel().override(attn_tp_rank=0, pp_rank=0):
+        early = sender(mgr, "127.0.0.1:8998", 12)
+        early.init(1)
+        early.send([0])
+        assert not waves
+        active = sender(mgr, "127.0.0.1:8998", 13)
+        active.init(2)
+        mgr.stage_layouts = (
+            dict(page_size=4, bytes_per_token=5, state_bytes_per_request=60),
+        )
+        if split:
+            active.send([0], state_indices=[])
+            active.send([1])
+        else:
+            active.send([0, 1], state_indices=None)
+        active.send([], state_indices=[[0]])
+    assert waves == ([(0.1, 0.2), (0.1, 0.8)] if split else [(0.1, 1.0)])
