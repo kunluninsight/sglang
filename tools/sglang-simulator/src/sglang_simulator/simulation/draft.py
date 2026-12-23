@@ -145,6 +145,12 @@ class CorrectDraftsDistribution:
         ]
 
     def sample(self, max_correct_drafts: int, req=None) -> int:
+        """Sample correct drafts for one verify step.
+
+        Initial-step counters advance only on sampleable calls
+        (``max_correct_drafts > 0``); calls capped at zero return immediately
+        without consuming an initial histogram slot.
+        """
         if not self.enabled or max_correct_drafts == 0:
             return 0
         if self._initial_steps:

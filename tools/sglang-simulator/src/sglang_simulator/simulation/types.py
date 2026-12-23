@@ -53,6 +53,9 @@ class SchedulerConfig:
     backend_version: Optional[str] = None
     # Compatibility toggles when simulating an older SGLang serving release on a
     # newer host tree. Defaults preserve the host tree's native behavior.
+    # None/True delegates to SGLang's native _init_mamba_path_cap_counts_host
+    # (which still respects host pool, cap, and buffer_only guards);
+    # False disables host-copy counting for legacy runtime compatibility.
     mamba_path_cap_counts_host: Optional[bool] = None
     prefill_load_exclude_bootstrap: bool = False
 

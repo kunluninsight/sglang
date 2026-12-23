@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import time
+from collections import defaultdict, deque
 from dataclasses import asdict, dataclass, field
 from functools import wraps
 from pathlib import Path
@@ -45,12 +46,18 @@ class CollectionState:
     active: bool = False
     requests: dict[str, RequestRecord] = field(default_factory=dict)
     schedule_batches: list[dict[str, Any]] = field(default_factory=list)
+    # Map id(batch) -> FIFO of (row, rids) so PP>1 interleaved microbatches and
+    # consecutive chunks for the same RID match their own forward row.
+    pending_batches: dict[int, deque[tuple[dict[str, Any], tuple[str, ...]]]] = field(
+        default_factory=lambda: defaultdict(deque)
+    )
 
     def start(self) -> None:
         if self.active:
             raise RuntimeError("baseline collection is already active")
         self.requests.clear()
         self.schedule_batches.clear()
+        self.pending_batches.clear()
         self.active = True
 
     def get_request(self, rid: str) -> RequestRecord:
@@ -99,6 +106,7 @@ class CollectionState:
         self.active = False
         self.requests.clear()
         self.schedule_batches.clear()
+        self.pending_batches.clear()
         return paths
 
 
@@ -382,6 +390,10 @@ class SchedulerCollectionHook(BaseHook):
                 )
                 row["accept_lens"] = [int(t) for t in values[: len(requests)]]
             COLLECTION_STATE.schedule_batches.append(row)
+            if requests:
+                COLLECTION_STATE.pending_batches[id(batch)].append(
+                    (row, tuple(str(req.rid) for req in requests))
+                )
             return result
 
         @wraps(original_result)
@@ -391,11 +403,12 @@ class SchedulerCollectionHook(BaseHook):
             requests = [(req, len(req.output_ids)) for req in (batch.reqs or ())]
             result = original_result(self, batch, *args, **kwargs)
             event_time = time.time()
-            if COLLECTION_STATE.schedule_batches and requests:
-                step = COLLECTION_STATE.schedule_batches[-1]
-                if [str(req.rid) for req, _ in requests] == [
-                    info["rid"] for info in step["request_infos"]
-                ]:
+            pending = COLLECTION_STATE.pending_batches.get(id(batch))
+            if pending and requests:
+                step, expected_rids = pending.popleft()
+                if not pending:
+                    COLLECTION_STATE.pending_batches.pop(id(batch), None)
+                if tuple(str(req.rid) for req, _ in requests) == expected_rids:
                     step["committed"] = [
                         len(req.output_ids) - old for req, old in requests
                     ]

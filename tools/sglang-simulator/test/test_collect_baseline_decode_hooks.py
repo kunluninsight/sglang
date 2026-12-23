@@ -85,3 +85,94 @@ def test_collector_records_speculative_decode_acceptance_and_wall_times(
     assert row["verify_ct"] == [1, 5]
     assert row["host_wall"] == 1000.0
     assert row["result_wall"] == 1000.0
+def test_collector_correlates_interleaved_pp_and_same_rid_chunks(tmp_path, monkeypatch):
+    monkeypatch.setenv(hooks.COLLECTION_OUTPUT_DIR_ENV, str(tmp_path))
+    monkeypatch.setattr(hooks, "_rank_prefix", lambda: "TP0")
+    monkeypatch.setattr(
+        "sglang.srt.runtime_context.get_parallel",
+        lambda: NS(attn_dp_enabled=False, pp_size=2, pp_rank=0),
+    )
+    monkeypatch.setattr(hooks, "_synchronize_device", lambda: None)
+
+    class _Clock:
+        def __init__(self):
+            self.n = 0
+
+        def time(self):
+            self.n += 1
+            return 1000.0 + self.n
+
+        def perf_counter(self):
+            self.n += 1
+            return 0.001 * self.n
+
+    monkeypatch.setattr(hooks, "time", _Clock())
+
+    class Scheduler:
+        def run_batch(self, batch):
+            return NS()
+
+        def process_input_requests(self, recv_reqs):
+            return None
+
+        def process_batch_result(self, batch):
+            for req in batch.reqs:
+                req.output_ids.append(1)
+                req.spec_verify_ct = len(req.output_ids)
+
+        def init_profiler(self):
+            return None
+
+    hooks.SchedulerCollectionHook.hook(Scheduler)
+    state = hooks.CollectionState()
+    monkeypatch.setattr(hooks, "COLLECTION_STATE", state)
+    state.start()
+
+    def _mk_req(rid):
+        return NS(
+            rid=rid,
+            origin_input_ids=[1] * 8,
+            cached_tokens_device=0,
+            cached_tokens_host=0,
+            cached_tokens_storage=0,
+            output_ids=[],
+            finished=lambda: False,
+        )
+
+    def _mk_prefill(req):
+        return NS(
+            forward_mode=ForwardMode.EXTEND,
+            reqs=[req],
+            extend_lens=[8],
+            prefix_lens=[0],
+        )
+
+    sched = Scheduler()
+    batch_a = _mk_prefill(_mk_req("req-a"))
+    batch_b = _mk_prefill(_mk_req("req-b"))
+    sched.run_batch(batch_a)
+    sched.run_batch(batch_b)
+    sched.process_batch_result(batch_a)
+    sched.process_batch_result(batch_b)
+
+    assert state.schedule_batches[0]["request_infos"][0]["rid"] == "req-a"
+    assert state.schedule_batches[0]["committed"] == [1]
+    assert "result_wall" in state.schedule_batches[0]
+    assert state.schedule_batches[1]["request_infos"][0]["rid"] == "req-b"
+    assert state.schedule_batches[1]["committed"] == [1]
+    assert state.schedule_batches[1]["result_wall"] > state.schedule_batches[0]["result_wall"]
+
+    shared_req = _mk_req("req-same")
+    chunk_1 = _mk_prefill(shared_req)
+    chunk_2 = _mk_prefill(shared_req)
+    sched.run_batch(chunk_1)
+    sched.run_batch(chunk_2)
+    sched.process_batch_result(chunk_1)
+    sched.process_batch_result(chunk_2)
+
+    assert state.schedule_batches[2]["committed"] == [1]
+    assert state.schedule_batches[2]["verify_ct"] == [1]
+    assert state.schedule_batches[3]["committed"] == [1]
+    assert state.schedule_batches[3]["verify_ct"] == [2]
+    assert state.schedule_batches[3]["result_wall"] > state.schedule_batches[2]["result_wall"]
+    assert not state.pending_batches
