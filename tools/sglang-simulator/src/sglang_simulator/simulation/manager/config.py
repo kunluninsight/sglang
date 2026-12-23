@@ -22,6 +22,8 @@ class ConfigManager:
     _ignore_cpu_overhead: Optional[bool] = None
     _mamba_path_cap_counts_host: Optional[bool] = None
     _mamba_path_cap_counts_host_loaded: bool = False
+    _queue_write_through_backups: Optional[bool] = None
+    _queue_write_through_backups_loaded: bool = False
     _prefill_load_exclude_bootstrap: Optional[bool] = None
 
     @classmethod
@@ -104,6 +106,8 @@ class ConfigManager:
         cls._ignore_cpu_overhead = None
         cls._mamba_path_cap_counts_host = None
         cls._mamba_path_cap_counts_host_loaded = False
+        cls._queue_write_through_backups = None
+        cls._queue_write_through_backups_loaded = False
         cls._prefill_load_exclude_bootstrap = None
 
     @classmethod
@@ -179,6 +183,9 @@ class ConfigManager:
         mamba_cap = cls.mamba_path_cap_counts_host()
         if mamba_cap is not None:
             config.mamba_path_cap_counts_host = mamba_cap
+        queue_wt = cls.queue_write_through_backups()
+        if queue_wt is not None:
+            config.queue_write_through_backups = queue_wt
         config.prefill_load_exclude_bootstrap = cls.prefill_load_exclude_bootstrap()
 
         for field_name in ["data_type", "kv_cache_data_type"]:
@@ -245,6 +252,23 @@ class ConfigManager:
             cls._mamba_path_cap_counts_host = value
             cls._mamba_path_cap_counts_host_loaded = True
         return cls._mamba_path_cap_counts_host
+
+    @classmethod
+    def queue_write_through_backups(cls) -> Optional[bool]:
+        """Optional compatibility override for UnifiedRadixCache write-through queueing.
+
+        Returns None when unset so the host SGLang tree uses its native behavior.
+        """
+        if not cls._queue_write_through_backups_loaded:
+            scheduler = cls._get_raw_config().get("scheduler", {})
+            value = scheduler.get("queue_write_through_backups")
+            if value is not None and not isinstance(value, bool):
+                raise ValueError(
+                    "scheduler.queue_write_through_backups must be a boolean or null"
+                )
+            cls._queue_write_through_backups = value
+            cls._queue_write_through_backups_loaded = True
+        return cls._queue_write_through_backups
 
     @classmethod
     def prefill_load_exclude_bootstrap(cls) -> bool:

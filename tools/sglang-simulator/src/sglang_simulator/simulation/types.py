@@ -57,6 +57,10 @@ class SchedulerConfig:
     # (which still respects host pool, cap, and buffer_only guards);
     # False disables host-copy counting for legacy runtime compatibility.
     mamba_path_cap_counts_host: Optional[bool] = None
+    # None/True preserves SGLang's native write-through backup queueing;
+    # False executes write-through backups immediately at insert time so host
+    # evictions co-publish with device stores for legacy runtime compatibility.
+    queue_write_through_backups: Optional[bool] = None
     prefill_load_exclude_bootstrap: bool = False
 
     @property

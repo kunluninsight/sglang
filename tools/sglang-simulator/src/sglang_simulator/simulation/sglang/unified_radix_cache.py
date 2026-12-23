@@ -18,6 +18,10 @@ class C_UnifiedRadixCacheHook(BaseHook):
         original_init_mamba_path_cap_counts_host = getattr(
             target, "_init_mamba_path_cap_counts_host", None
         )
+        original_queue_write_through_backup = getattr(
+            target, "_queue_write_through_backup", None
+        )
+        has_immediate_backup = hasattr(target, "_execute_and_commit_kv_backup")
 
         def handle_pending_operations(controller):
             if controller is None:
@@ -54,3 +58,18 @@ class C_UnifiedRadixCacheHook(BaseHook):
             target._init_mamba_path_cap_counts_host = (
                 wrapped_init_mamba_path_cap_counts_host
             )
+
+        if original_queue_write_through_backup is not None and has_immediate_backup:
+
+            def wrapped_queue_write_through_backup(self, action, *args, **kwargs):
+                if ConfigManager.queue_write_through_backups() is False:
+                    if not getattr(self, "_sim_logged_immediate_wt", False):
+                        self._sim_logged_immediate_wt = True
+                        logger.info(
+                            "Executing write-through backups immediately at insert "
+                            "time per scheduler.queue_write_through_backups=false"
+                        )
+                    return self._execute_and_commit_kv_backup(action)
+                return original_queue_write_through_backup(self, action, *args, **kwargs)
+
+            target._queue_write_through_backup = wrapped_queue_write_through_backup

@@ -31,6 +31,7 @@ def _write_config(tmp_path, monkeypatch, scheduler_cfg: dict):
 def test_config_manager_compat_defaults_and_overrides(tmp_path, monkeypatch):
     _write_config(tmp_path, monkeypatch, {})
     assert ConfigManager.mamba_path_cap_counts_host() is None
+    assert ConfigManager.queue_write_through_backups() is None
     assert ConfigManager.prefill_load_exclude_bootstrap() is False
 
     _write_config(
@@ -38,15 +39,18 @@ def test_config_manager_compat_defaults_and_overrides(tmp_path, monkeypatch):
         monkeypatch,
         {
             "mamba_path_cap_counts_host": False,
+            "queue_write_through_backups": False,
             "prefill_load_exclude_bootstrap": True,
         },
     )
     assert ConfigManager.mamba_path_cap_counts_host() is False
+    assert ConfigManager.queue_write_through_backups() is False
     assert ConfigManager.prefill_load_exclude_bootstrap() is True
 
     sched = SchedulerConfig()
     ConfigManager.set_scheduler_config(sched)
     assert sched.mamba_path_cap_counts_host is False
+    assert sched.queue_write_through_backups is False
     assert sched.prefill_load_exclude_bootstrap is True
 
 
@@ -54,6 +58,10 @@ def test_config_manager_rejects_invalid_compat_types(tmp_path, monkeypatch):
     _write_config(tmp_path, monkeypatch, {"mamba_path_cap_counts_host": "false"})
     with pytest.raises(ValueError, match="mamba_path_cap_counts_host"):
         ConfigManager.mamba_path_cap_counts_host()
+
+    _write_config(tmp_path, monkeypatch, {"queue_write_through_backups": "false"})
+    with pytest.raises(ValueError, match="queue_write_through_backups"):
+        ConfigManager.queue_write_through_backups()
 
     _write_config(tmp_path, monkeypatch, {"prefill_load_exclude_bootstrap": 1})
     with pytest.raises(ValueError, match="prefill_load_exclude_bootstrap"):
@@ -138,3 +146,57 @@ def test_waiting_for_prefill_excluding_bootstrap():
         get_chunked_req=lambda: None,
     )
     assert waiting_for_prefill_excluding_bootstrap(probe_unmatched) == int(4096 * 0.75)
+
+
+def test_unified_radix_cache_hook_queue_write_through_override(tmp_path, monkeypatch):
+    class FakeUnifiedRadixCache:
+        def __init__(self):
+            self.cache_controller = None
+            self.queued = []
+            self.immediate = []
+
+        def check_hicache_events(self):
+            return "ok"
+
+        def _queue_write_through_backup(self, action):
+            self.queued.append(action)
+
+        def _execute_and_commit_kv_backup(self, action):
+            self.immediate.append(action)
+
+    C_UnifiedRadixCacheHook.hook(FakeUnifiedRadixCache)
+
+    # Default (None): native queued write-through runs.
+    _write_config(tmp_path, monkeypatch, {})
+    cache_default = FakeUnifiedRadixCache()
+    cache_default._queue_write_through_backup("act-default")
+    assert cache_default.queued == ["act-default"]
+    assert cache_default.immediate == []
+
+    # Explicit True: native queued write-through runs.
+    _write_config(tmp_path, monkeypatch, {"queue_write_through_backups": True})
+    cache_true = FakeUnifiedRadixCache()
+    cache_true._queue_write_through_backup("act-true")
+    assert cache_true.queued == ["act-true"]
+    assert cache_true.immediate == []
+
+    # Explicit False: immediate backup runs at insert time.
+    _write_config(tmp_path, monkeypatch, {"queue_write_through_backups": False})
+    cache_false = FakeUnifiedRadixCache()
+    cache_false._queue_write_through_backup("act-false-1")
+    cache_false._queue_write_through_backup("act-false-2")
+    assert cache_false.queued == []
+    assert cache_false.immediate == ["act-false-1", "act-false-2"]
+
+
+def test_unified_radix_cache_hook_skips_write_through_when_method_missing():
+    class OlderUnifiedRadixCache:
+        def __init__(self):
+            self.cache_controller = None
+
+        def check_hicache_events(self):
+            return "ok"
+
+    C_UnifiedRadixCacheHook.hook(OlderUnifiedRadixCache)
+    cache = OlderUnifiedRadixCache()
+    assert not hasattr(cache, "_queue_write_through_backup")
