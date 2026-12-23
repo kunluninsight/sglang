@@ -176,3 +176,76 @@ def test_collector_correlates_interleaved_pp_and_same_rid_chunks(tmp_path, monke
     assert state.schedule_batches[3]["verify_ct"] == [2]
     assert state.schedule_batches[3]["result_wall"] > state.schedule_batches[2]["result_wall"]
     assert not state.pending_batches
+
+
+def test_collector_correlates_batch_copy_snapshot_and_reused_batch(tmp_path, monkeypatch):
+    """Overlap/PP batch.copy() snapshots correlate via forward_iter; unmatched results are counted."""
+    monkeypatch.setenv(hooks.COLLECTION_OUTPUT_DIR_ENV, str(tmp_path))
+    monkeypatch.setattr(hooks, "_rank_prefix", lambda: "TP0")
+    monkeypatch.setattr(
+        "sglang.srt.runtime_context.get_parallel",
+        lambda: NS(attn_dp_enabled=False, pp_size=1),
+    )
+    monkeypatch.setattr(hooks, "_synchronize_device", lambda: None)
+
+    class Scheduler:
+        def process_input_requests(self, recv_reqs):
+            return None
+
+        def run_batch(self, batch):
+            return NS(accept_lens=[2, 4])
+
+        def process_batch_result(self, batch):
+            for req, n in zip(batch.reqs, [2, 4]):
+                req.output_ids.extend([99] * n)
+                req.spec_verify_ct += 1
+
+        def init_profiler(self):
+            return None
+
+    hooks.SchedulerCollectionHook.hook(Scheduler)
+    state = hooks.CollectionState()
+    monkeypatch.setattr(hooks, "COLLECTION_STATE", state)
+    state.start()
+    sched = Scheduler()
+
+    r1 = NS(rid="r1", origin_input_ids=[1], output_ids=[10], spec_verify_ct=0, finished=lambda: False)
+    r2 = NS(rid="r2", origin_input_ids=[2], output_ids=[20], spec_verify_ct=0, finished=lambda: False)
+    batch = NS(
+        forward_mode=ForwardMode.DECODE,
+        forward_iter=7,
+        reqs=[r1, r2],
+        seq_lens_cpu=_SeqLens([128, 256]),
+        beam_tail=None,
+    )
+
+    try:
+        # 1. Shallow snapshot (batch.copy()) with same forward_iter must correlate cleanly.
+        sched.run_batch(batch)
+        snapshot = NS(**vars(batch))
+        snapshot.reqs = batch.reqs[:]
+        sched.process_batch_result(snapshot)
+
+        # 2. Reusing the same batch object on a new forward_iter also correlates cleanly.
+        batch.forward_iter = 8
+        sched.run_batch(batch)
+        snapshot2 = NS(**vars(batch))
+        snapshot2.reqs = batch.reqs[:]
+        sched.process_batch_result(snapshot2)
+
+        # 3. Stray process_batch_result with unknown forward_iter increments unmatched_batch_results.
+        stray = NS(**vars(batch))
+        stray.forward_iter = 999
+        stray.reqs = batch.reqs[:]
+        sched.process_batch_result(stray)
+
+        assert len(state.schedule_batches) == 2
+        assert state.schedule_batches[0]["committed"] == [2, 4]
+        assert state.schedule_batches[0]["verify_ct"] == [1, 1]
+        assert "result_wall" in state.schedule_batches[0]
+        assert state.schedule_batches[1]["committed"] == [2, 4]
+        assert state.schedule_batches[1]["verify_ct"] == [2, 2]
+        assert not state.pending_batches
+        assert state.unmatched_batch_results == 1
+    finally:
+        state.stop_and_export()

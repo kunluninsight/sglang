@@ -48,9 +48,10 @@ class CollectionState:
     schedule_batches: list[dict[str, Any]] = field(default_factory=list)
     # Map id(batch) -> FIFO of (row, rids) so PP>1 interleaved microbatches and
     # consecutive chunks for the same RID match their own forward row.
-    pending_batches: dict[int, deque[tuple[dict[str, Any], tuple[str, ...]]]] = field(
+    pending_batches: dict[tuple[Any, ...], deque[tuple[dict[str, Any], tuple[str, ...]]]] = field(
         default_factory=lambda: defaultdict(deque)
     )
+    unmatched_batch_results: int = 0
 
     def start(self) -> None:
         if self.active:
@@ -58,6 +59,7 @@ class CollectionState:
         self.requests.clear()
         self.schedule_batches.clear()
         self.pending_batches.clear()
+        self.unmatched_batch_results = 0
         self.active = True
 
     def get_request(self, rid: str) -> RequestRecord:
@@ -107,6 +109,7 @@ class CollectionState:
         self.requests.clear()
         self.schedule_batches.clear()
         self.pending_batches.clear()
+        self.unmatched_batch_results = 0
         return paths
 
 
@@ -295,6 +298,20 @@ class TokenizerManagerCollectionHook(BaseHook):
         target._send_batch_request = send_batch
 
 
+def _batch_correlation_key(scheduler: Any, batch: Any) -> tuple[Any, ...]:
+    """Identify a scheduled batch across run_batch -> process_batch_result.
+
+    Overlap and PP+speculative paths pass a shallow copy (``batch.copy()``) to
+    ``process_batch_result`` while preserving ``batch.forward_iter``, so key by
+    ``(scheduler, forward_iter)`` first and fall back to object identity when
+    ``forward_iter`` is unavailable.
+    """
+    forward_iter = getattr(batch, "forward_iter", None)
+    if forward_iter is not None:
+        return ("iter", id(scheduler), int(forward_iter))
+    return ("obj", id(scheduler), id(batch))
+
+
 class SchedulerCollectionHook(BaseHook):
     HOOK_CLASS_NAME = "Scheduler"
     HOOK_MODULE_NAME = "sglang.srt.managers.scheduler"
@@ -391,7 +408,7 @@ class SchedulerCollectionHook(BaseHook):
                 row["accept_lens"] = [int(t) for t in values[: len(requests)]]
             COLLECTION_STATE.schedule_batches.append(row)
             if requests:
-                COLLECTION_STATE.pending_batches[id(batch)].append(
+                COLLECTION_STATE.pending_batches[_batch_correlation_key(self, batch)].append(
                     (row, tuple(str(req.rid) for req in requests))
                 )
             return result
@@ -403,19 +420,26 @@ class SchedulerCollectionHook(BaseHook):
             requests = [(req, len(req.output_ids)) for req in (batch.reqs or ())]
             result = original_result(self, batch, *args, **kwargs)
             event_time = time.time()
-            pending = COLLECTION_STATE.pending_batches.get(id(batch))
-            if pending and requests:
-                step, expected_rids = pending.popleft()
-                if not pending:
-                    COLLECTION_STATE.pending_batches.pop(id(batch), None)
-                if tuple(str(req.rid) for req, _ in requests) == expected_rids:
-                    step["committed"] = [
-                        len(req.output_ids) - old for req, old in requests
-                    ]
-                    step["verify_ct"] = [
-                        int(getattr(req, "spec_verify_ct", 0)) for req, _ in requests
-                    ]
-                    step["result_wall"] = event_time
+            if requests:
+                batch_key = _batch_correlation_key(self, batch)
+                pending = COLLECTION_STATE.pending_batches.get(batch_key)
+                if pending:
+                    step, expected_rids = pending.popleft()
+                    if not pending:
+                        COLLECTION_STATE.pending_batches.pop(batch_key, None)
+                    if tuple(str(req.rid) for req, _ in requests) == expected_rids:
+                        step["committed"] = [
+                            len(req.output_ids) - old for req, old in requests
+                        ]
+                        step["verify_ct"] = [
+                            int(getattr(req, "spec_verify_ct", 0))
+                            for req, _ in requests
+                        ]
+                        step["result_wall"] = event_time
+                    else:
+                        COLLECTION_STATE.unmatched_batch_results += 1
+                else:
+                    COLLECTION_STATE.unmatched_batch_results += 1
             for req, previous_length in requests:
                 record = COLLECTION_STATE.requests.get(str(req.rid))
                 if record is None:
