@@ -3,7 +3,7 @@
 from types import SimpleNamespace
 
 import pytest
-from sglang_simulator.simulation.draft import CorrectDraftsDistribution
+from sglang_simulator.simulation.draft import CorrectDraftsDistribution, draft_histogram_width
 
 
 def test_flat_list_and_request_profiles_backwards_compat():
@@ -240,3 +240,14 @@ def test_initial_histograms_advance_only_on_sampleable_steps():
     )
     req = SimpleNamespace()
     assert [dist.sample(cap, req) for cap in (0, 3, 3, 3)] == [0, 1, 2, 3]
+
+
+def test_unified_prefix_slots_and_width_helper():
+    two_phase = CorrectDraftsDistribution(
+        {"initial_steps": 3, "initial_histogram": [1, 0, 0, 0], "histogram": [0, 0, 0, 1]}
+    )
+    assert len(two_phase._prefix_slots) == 3
+    assert two_phase._prefix_slots[0] is two_phase._prefix_slots[2]
+    assert draft_histogram_width([1, 2, 3, 4]) == 4
+    assert draft_histogram_width({"histogram": [1, 2, 3]}) == 3
+    assert draft_histogram_width({"request_profiles": [[1, 2], [2, 1]]}) == 2

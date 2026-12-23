@@ -1,7 +1,27 @@
 """Sample the number of correct drafts per verify step, excluding the bonus token."""
 
-import random
 from decimal import Decimal
+import random
+
+
+def draft_histogram_width(distribution) -> int:
+    """Return the verify width (number of bins) of a draft distribution config."""
+    if isinstance(distribution, dict):
+        if "request_profiles" in distribution:
+            profiles = distribution["request_profiles"]
+            if not isinstance(profiles, list) or not profiles:
+                raise ValueError(
+                    "spec_correct_drafts_histogram requires a nonempty request_profiles array"
+                )
+            return len(profiles[0])
+        if "histogram" in distribution:
+            return len(distribution["histogram"])
+        raise ValueError(
+            "spec_correct_drafts_histogram dict requires 'histogram' or 'request_profiles'"
+        )
+    if isinstance(distribution, list) and distribution:
+        return len(distribution)
+    raise ValueError("spec_correct_drafts_histogram must be a nonempty array or mapping")
 
 
 class CorrectDraftsDistribution:
@@ -20,12 +40,12 @@ class CorrectDraftsDistribution:
         self.enabled = distribution is not None
         self.max_correct_drafts = 0
         self._rng = random.Random(seed)
-        self.slots = []
-        self._profile_slots = []
-        self._remaining_profile_indices = []
-        self._initial_steps = 0
-        self._initial_slots = []
-        self._initial_step_slots = []
+        self.slots: tuple[int, ...] = ()
+        self._profile_slots: tuple[tuple[int, ...], ...] = ()
+        self._remaining_profile_indices: list[int] = []
+        # Unified per-step prefix slot tables; both initial_steps+initial_histogram
+        # and initial_histograms normalize into this single representation at parse time.
+        self._prefix_slots: tuple[tuple[int, ...], ...] = ()
         if not self.enabled:
             return
         if isinstance(distribution, dict):
@@ -53,7 +73,9 @@ class CorrectDraftsDistribution:
                 raise ValueError(
                     "spec_correct_drafts_histogram requires a nonempty request_profiles array"
                 )
-            self._profile_slots = [self._build_slots(profile) for profile in profiles]
+            self._profile_slots = tuple(
+                self._build_slots(profile) for profile in profiles
+            )
             if len({len(profile) for profile in profiles}) != 1:
                 raise ValueError(
                     "spec_correct_drafts_histogram request profiles must have equal width"
@@ -64,6 +86,12 @@ class CorrectDraftsDistribution:
             self.slots = self._build_slots(histogram)
             width = len(histogram)
 
+        self._prefix_slots = self._parse_prefix_slots(distribution, width)
+        self.max_correct_drafts = width - 1
+
+    def _parse_prefix_slots(
+        self, distribution: dict, width: int
+    ) -> tuple[tuple[int, ...], ...]:
         has_init_steps = "initial_steps" in distribution
         has_init_hist = "initial_histogram" in distribution
         has_init_hists = "initial_histograms" in distribution
@@ -84,13 +112,13 @@ class CorrectDraftsDistribution:
                     "spec_correct_drafts_histogram initial_steps must be a positive int"
                 )
             initial_hist = distribution["initial_histogram"]
-            self._initial_slots = self._build_slots(initial_hist)
+            slots = self._build_slots(initial_hist)
             if len(initial_hist) != width:
                 raise ValueError(
                     "spec_correct_drafts_histogram initial_histogram must match steady width"
                 )
-            self._initial_steps = initial_steps
-        elif has_init_hists:
+            return (slots,) * initial_steps
+        if has_init_hists:
             initial_hists = distribution["initial_histograms"]
             if not isinstance(initial_hists, list) or not initial_hists:
                 raise ValueError(
@@ -104,11 +132,10 @@ class CorrectDraftsDistribution:
                         "spec_correct_drafts_histogram initial_histograms entries must match steady width"
                     )
                 step_slots.append(slots)
-            self._initial_step_slots = step_slots
-            self._initial_steps = len(step_slots)
-        self.max_correct_drafts = width - 1
+            return tuple(step_slots)
+        return ()
 
-    def _build_slots(self, distribution):
+    def _build_slots(self, distribution) -> tuple[int, ...]:
         if not isinstance(distribution, list) or not distribution:
             raise ValueError(
                 "spec_correct_drafts_histogram must be a nonempty array of weights"
@@ -138,11 +165,11 @@ class CorrectDraftsDistribution:
         )
         for i in order[: self._NUM_SLOTS - sum(counts)]:
             counts[i] += 1
-        return [
+        return tuple(
             num_correct_drafts
             for num_correct_drafts, count in enumerate(counts)
             for _ in range(count)
-        ]
+        )
 
     def sample(self, max_correct_drafts: int, req=None) -> int:
         """Sample correct drafts for one verify step.
@@ -153,18 +180,15 @@ class CorrectDraftsDistribution:
         """
         if not self.enabled or max_correct_drafts == 0:
             return 0
-        if self._initial_steps:
+        if self._prefix_slots:
             if req is None:
                 raise ValueError("sampling an initial histogram requires a request")
             step = req.__dict__.get("_sim_draft_step", 0)
             req._sim_draft_step = step + 1
-            if step < self._initial_steps:
-                initial_slots = (
-                    self._initial_step_slots[step]
-                    if self._initial_step_slots
-                    else self._initial_slots
+            if step < len(self._prefix_slots):
+                return min(
+                    self._rng.choice(self._prefix_slots[step]), max_correct_drafts
                 )
-                return min(self._rng.choice(initial_slots), max_correct_drafts)
         slots = self.slots
         if self._profile_slots:
             if req is None:

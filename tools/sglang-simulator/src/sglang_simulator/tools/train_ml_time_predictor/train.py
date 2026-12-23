@@ -14,6 +14,9 @@ import joblib
 import numpy as np
 import sklearn
 from sglang_simulator.time_predictor.ml_dp import DPStepRegressor
+from sglang_simulator.tools.train_ml_time_predictor.draft_profile import (
+    fit_draft_profile_from_root,
+)
 from sglang_simulator.time_predictor.ml_features import (
     ML_FEATURE_NAMES,
     ML_FEATURE_NAMES_V2,
@@ -526,6 +529,10 @@ def main(argv=None):
         suffix = "dp" if grouped else f"hgbmono_{loss}"
         with (output / f"latency_model_{suffix}.pkl").open("xb") as destination:
             joblib.dump(bundle, destination)
+    if not args.forward_modes or any(m in (2, 5, 6) for m in args.forward_modes):
+        draft_fit = fit_draft_profile_from_root(args.data_root)
+        if draft_fit is not None:
+            summary["draft_profile"] = draft_fit.to_summary_dict()
     with (output / "summary.json").open("x") as destination:
         json.dump(summary, destination, indent=2)
         destination.write("\n")
