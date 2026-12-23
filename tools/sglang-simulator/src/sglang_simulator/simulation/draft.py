@@ -7,7 +7,13 @@ from decimal import Decimal
 class CorrectDraftsDistribution:
     _NUM_SLOTS = 1000
     _ALLOWED_DICT_KEYS = frozenset(
-        {"histogram", "request_profiles", "initial_steps", "initial_histogram"}
+        {
+            "histogram",
+            "request_profiles",
+            "initial_steps",
+            "initial_histogram",
+            "initial_histograms",
+        }
     )
 
     def __init__(self, distribution, seed: int = 0):
@@ -19,6 +25,7 @@ class CorrectDraftsDistribution:
         self._remaining_profile_indices = []
         self._initial_steps = 0
         self._initial_slots = []
+        self._initial_step_slots = []
         if not self.enabled:
             return
         if isinstance(distribution, dict):
@@ -59,6 +66,12 @@ class CorrectDraftsDistribution:
 
         has_init_steps = "initial_steps" in distribution
         has_init_hist = "initial_histogram" in distribution
+        has_init_hists = "initial_histograms" in distribution
+        if has_init_hists and (has_init_steps or has_init_hist):
+            raise ValueError(
+                "spec_correct_drafts_histogram cannot combine 'initial_histograms' "
+                "with 'initial_steps' or 'initial_histogram'"
+            )
         if has_init_steps != has_init_hist:
             raise ValueError(
                 "spec_correct_drafts_histogram requires both 'initial_steps' and "
@@ -77,6 +90,22 @@ class CorrectDraftsDistribution:
                     "spec_correct_drafts_histogram initial_histogram must match steady width"
                 )
             self._initial_steps = initial_steps
+        elif has_init_hists:
+            initial_hists = distribution["initial_histograms"]
+            if not isinstance(initial_hists, list) or not initial_hists:
+                raise ValueError(
+                    "spec_correct_drafts_histogram requires a nonempty initial_histograms array"
+                )
+            step_slots = []
+            for hist in initial_hists:
+                slots = self._build_slots(hist)
+                if len(hist) != width:
+                    raise ValueError(
+                        "spec_correct_drafts_histogram initial_histograms entries must match steady width"
+                    )
+                step_slots.append(slots)
+            self._initial_step_slots = step_slots
+            self._initial_steps = len(step_slots)
         self.max_correct_drafts = width - 1
 
     def _build_slots(self, distribution):
@@ -124,7 +153,12 @@ class CorrectDraftsDistribution:
             step = req.__dict__.get("_sim_draft_step", 0)
             req._sim_draft_step = step + 1
             if step < self._initial_steps:
-                return min(self._rng.choice(self._initial_slots), max_correct_drafts)
+                initial_slots = (
+                    self._initial_step_slots[step]
+                    if self._initial_step_slots
+                    else self._initial_slots
+                )
+                return min(self._rng.choice(initial_slots), max_correct_drafts)
         slots = self.slots
         if self._profile_slots:
             if req is None:

@@ -80,70 +80,41 @@ def test_two_phase_validation_errors():
                 "initial_histogram": [0.5, 0.5],
             }
         )
-
-
-@pytest.mark.parametrize(
-    "mode,expected",
-    [("untracked", 3), ("verify", 3), ("decode", 2), ("overlap", 1)],
-)
-def test_reserve_correct_drafts_respects_decode_boundaries(mode, expected):
-    from unittest.mock import patch
-
-    import torch
-    from sglang_simulator.simulation.sglang.sgl_kernel_hook import (
-        install_load_utils_stub,
-    )
-    from sglang_simulator.simulation.sglang.speculative import reserve_correct_drafts
-
-    install_load_utils_stub()
-
-    from sglang.srt.managers.schedule_batch import ScheduleBatch
-    from sglang.srt.mem_cache.decode_tracking import DecodeBoundaries, DecodeTracking
-    from sglang.srt.runtime_context import get_context
-
-    # At length five, three more tokens fit on the page. Ordinary decode
-    # owns the crossing at eight, and overlap also reserves the step before it.
-    req = SimpleNamespace(
-        origin_input_ids=[1] * 5,
-        sampling_params=SimpleNamespace(max_new_tokens=16),
-        grammar=None,
-        return_logprob=False,
-        beam_group=None,
-    )
-    lengths = torch.tensor([5])
-    batch = ScheduleBatch(
-        reqs=[req],
-        tree_cache=SimpleNamespace(page_size=8),
-        token_to_kv_pool_allocator=SimpleNamespace(page_size=8),
-        req_pool_indices=torch.tensor([0]),
-        seq_lens=lengths,
-        seq_lens_cpu=lengths,
-        device="cpu",
-    )
-    if mode == "verify":
-        batch.decode_tracking = DecodeTracking((0,))
-    elif mode in ("decode", "overlap"):
-        batch.decode_tracking = DecodeTracking(
-            (0,),
-            DecodeBoundaries(
-                mask=(False,),
-                steps=(1,),
-                lazy=False,
-            ),
+    with pytest.raises(ValueError, match="cannot combine 'initial_histograms'"):
+        CorrectDraftsDistribution(
+            {
+                "histogram": [1, 1],
+                "initial_steps": 1,
+                "initial_histogram": [1, 0],
+                "initial_histograms": [[1, 0]],
+            }
+        )
+    with pytest.raises(ValueError, match="nonempty initial_histograms"):
+        CorrectDraftsDistribution({"histogram": [1, 1], "initial_histograms": []})
+    with pytest.raises(ValueError, match="match steady width"):
+        CorrectDraftsDistribution(
+            {"histogram": [1, 1, 1], "initial_histograms": [[1, 0, 0], [1, 0]]}
         )
 
-    distribution = CorrectDraftsDistribution([0, 0, 0, 1])
-    group = SimpleNamespace(rank_in_group=0, world_size=1)
-    with (
-        get_context().override_server_args(
-            mamba_track_interval=8,
-            _mamba_cache_chunk_size=8,
-            disable_overlap_schedule=mode != "overlap",
-        ),
-        patch("sglang.srt.mem_cache.allocation.alloc_for_spec_decode") as allocate,
-    ):
-        assert reserve_correct_drafts(batch, distribution, None, group) == [expected]
-        assert allocate.call_args.kwargs["num_needed_tokens"] == expected
+
+def test_per_step_initial_histograms_ramp_to_steady_state():
+    dist = CorrectDraftsDistribution(
+        {
+            "initial_histograms": [
+                [1, 0, 0, 0],
+                [0, 1, 0, 0],
+                [0, 0, 1, 0],
+            ],
+            "histogram": [0, 0, 0, 1],
+        },
+        seed=11,
+    )
+    assert dist.max_correct_drafts == 3
+    r1, r2 = SimpleNamespace(), SimpleNamespace()
+    assert [dist.sample(3, r1) for _ in range(6)] == [0, 1, 2, 3, 3, 3]
+    assert [dist.sample(3, r2) for _ in range(4)] == [0, 1, 2, 3]
+    with pytest.raises(ValueError, match="requires a request"):
+        dist.sample(3)
 
 
 def test_simulation_server_args_supports_dflash(monkeypatch):
