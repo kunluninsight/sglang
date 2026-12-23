@@ -20,6 +20,9 @@ class ConfigManager:
     _scheduler_config: Optional[SchedulerConfig] = None
     _raw_config: Optional[dict] = None
     _ignore_cpu_overhead: Optional[bool] = None
+    _mamba_path_cap_counts_host: Optional[bool] = None
+    _mamba_path_cap_counts_host_loaded: bool = False
+    _prefill_load_exclude_bootstrap: Optional[bool] = None
 
     @classmethod
     def load_config(cls) -> None:
@@ -99,6 +102,9 @@ class ConfigManager:
         cls._platform_config = None
         cls._scheduler_config = None
         cls._ignore_cpu_overhead = None
+        cls._mamba_path_cap_counts_host = None
+        cls._mamba_path_cap_counts_host_loaded = False
+        cls._prefill_load_exclude_bootstrap = None
 
     @classmethod
     def set_model_info(cls, model: ModelInfo):
@@ -170,6 +176,11 @@ class ConfigManager:
             if field_value is not None:
                 setattr(config, field_name, field_value)
 
+        mamba_cap = cls.mamba_path_cap_counts_host()
+        if mamba_cap is not None:
+            config.mamba_path_cap_counts_host = mamba_cap
+        config.prefill_load_exclude_bootstrap = cls.prefill_load_exclude_bootstrap()
+
         for field_name in ["data_type", "kv_cache_data_type"]:
             field_value = external_config.get(field_name)
             if field_value is not None:
@@ -216,6 +227,41 @@ class ConfigManager:
                 )
             cls._ignore_cpu_overhead = ignore
         return cls._ignore_cpu_overhead
+
+    @classmethod
+    def mamba_path_cap_counts_host(cls) -> Optional[bool]:
+        """Override whether the per-path Mamba state cap counts/evicts host copies.
+
+        ``None`` (default) keeps the host SGLang tree's native behavior. Setting
+        ``false`` retains ancestor host Mamba checkpoints to match SGLang v1.0.0.
+        """
+        if not cls._mamba_path_cap_counts_host_loaded:
+            scheduler = cls._get_raw_config().get("scheduler", {})
+            value = scheduler.get("mamba_path_cap_counts_host")
+            if value is not None and not isinstance(value, bool):
+                raise ValueError(
+                    "scheduler.mamba_path_cap_counts_host must be a boolean or null"
+                )
+            cls._mamba_path_cap_counts_host = value
+            cls._mamba_path_cap_counts_host_loaded = True
+        return cls._mamba_path_cap_counts_host
+
+    @classmethod
+    def prefill_load_exclude_bootstrap(cls) -> bool:
+        """Whether prefill ``num_waiting_uncached_tokens`` excludes PD bootstrap queue.
+
+        Defaults to ``False`` (native host tree behavior). Setting ``true`` matches
+        SGLang v1.0.0 where only regular waiters and the unfinished chunk contribute.
+        """
+        if cls._prefill_load_exclude_bootstrap is None:
+            scheduler = cls._get_raw_config().get("scheduler", {})
+            value = scheduler.get("prefill_load_exclude_bootstrap", False)
+            if not isinstance(value, bool):
+                raise ValueError(
+                    "scheduler.prefill_load_exclude_bootstrap must be a boolean"
+                )
+            cls._prefill_load_exclude_bootstrap = value
+        return cls._prefill_load_exclude_bootstrap
 
     @classmethod
     def get_inference_time_predictor(

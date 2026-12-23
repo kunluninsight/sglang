@@ -384,6 +384,20 @@ class C_SchedulerHook(BaseHook):
                 seed
             )
             original_init(self, *args, **kwargs)
+            if (
+                not offline
+                and self.disaggregation_mode == DisaggregationMode.PREFILL
+                and ConfigManager.prefill_load_exclude_bootstrap()
+            ):
+                from sglang_simulator.simulation.sglang.prefill_load import (
+                    align_prefill_load_exclude_bootstrap,
+                )
+
+                align_prefill_load_exclude_bootstrap(self)
+                logger.info(
+                    "Aligned prefill load_inquirer per "
+                    "scheduler.prefill_load_exclude_bootstrap=true"
+                )
             from sglang.srt.runtime_context import get_parallel
 
             parallel = get_parallel()

@@ -1,4 +1,8 @@
 from sglang_simulator.hook import BaseHook
+from sglang_simulator.simulation.manager import ConfigManager
+from sglang_simulator.utils import get_logger
+
+logger = get_logger()
 
 
 class C_UnifiedRadixCacheHook(BaseHook):
@@ -11,6 +15,9 @@ class C_UnifiedRadixCacheHook(BaseHook):
     @classmethod
     def hook(cls, target):
         original_check_hicache_events = target.check_hicache_events
+        original_init_mamba_path_cap_counts_host = getattr(
+            target, "_init_mamba_path_cap_counts_host", None
+        )
 
         def handle_pending_operations(controller):
             if controller is None:
@@ -32,3 +39,18 @@ class C_UnifiedRadixCacheHook(BaseHook):
             return result
 
         target.check_hicache_events = wrapped_check_hicache_events
+
+        if original_init_mamba_path_cap_counts_host is not None:
+
+            def wrapped_init_mamba_path_cap_counts_host(self, *args, **kwargs):
+                if ConfigManager.mamba_path_cap_counts_host() is False:
+                    logger.info(
+                        "Skipping mamba_path_cap_counts_host per "
+                        "scheduler.mamba_path_cap_counts_host=false"
+                    )
+                    return
+                return original_init_mamba_path_cap_counts_host(self, *args, **kwargs)
+
+            target._init_mamba_path_cap_counts_host = (
+                wrapped_init_mamba_path_cap_counts_host
+            )

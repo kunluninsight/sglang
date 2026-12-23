@@ -51,6 +51,10 @@ class SchedulerConfig:
     # framework backend
     backend_name: str = "sglang"
     backend_version: Optional[str] = None
+    # Compatibility toggles when simulating an older SGLang serving release on a
+    # newer host tree. Defaults preserve the host tree's native behavior.
+    mamba_path_cap_counts_host: Optional[bool] = None
+    prefill_load_exclude_bootstrap: bool = False
 
     @property
     def num_proposed_drafts(self) -> int:
