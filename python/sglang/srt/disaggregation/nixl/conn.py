@@ -1615,6 +1615,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 reqs_to_be_processed = list(room_transfer_infos.items())
                 # Sent after the loop, one pack-buffer window at a time.
                 dcp_reqs = []
+                completed_staged = []
 
                 # Set when staging allocation/watermark is not yet ready and
                 # the chunk has been re-enqueued. We then break out of the
@@ -1625,6 +1626,13 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 for peer, req in reqs_to_be_processed:
                     assert room == req.room
                     if req.is_dummy:
+                        continue
+                    if (
+                        kv_chunk.staging_sent
+                        and req.agent_name in kv_chunk.staging_sent
+                    ):
+                        # Skip peers that already completed staging KV, state,
+                        # and aux before a later peer deferred this chunk.
                         continue
 
                     self.validate_aux_buffers_by_count(
@@ -1646,6 +1654,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     # Skip KV RDMA transfer when there are no pages to send
                     # (e.g., decode-side radix cache matched the entire prefix).
                     # Aux data is still sent below when is_last_chunk=True.
+                    staged = False
                     if (
                         len(kv_chunk.prefill_kv_indices) > 0
                         and self.kv_args.kv_data_ptrs
@@ -1788,6 +1797,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                                     writer_id=peer.agent_name,
                                     targets=[peer.addr],
                                 )
+                                staged = True
 
                     if kv_chunk.is_last_chunk:
                         if kv_chunk.prefill_aux_index is None:
@@ -1796,6 +1806,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                             peer.layout.tp_rank
                         ):
                             # KV pages only; the peer sends state and aux.
+                            if staged:
+                                completed_staged.append(req.agent_name)
                             continue
                         if kv_chunk.state_indices:
                             state_xfer_handles = self.maybe_send_extra(
@@ -1821,6 +1833,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                                 )
                             )
 
+                    if staged:
+                        completed_staged.append(req.agent_name)
+
                 if dcp_reqs and not staging_deferred:
                     if not self._send_kvcache_dcp_windows(
                         kv_chunk, dcp_reqs, worker_index, handles
@@ -1837,6 +1852,11 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     )
 
                 if staging_deferred:
+                    if completed_staged:
+                        if kv_chunk.staging_sent is None:
+                            kv_chunk.staging_sent = set(completed_staged)
+                        else:
+                            kv_chunk.staging_sent.update(completed_staged)
                     # Drain posted writes before the retry reuses this worker's
                     # packing buffers; the re-enqueued chunk stays counted.
                     continue
