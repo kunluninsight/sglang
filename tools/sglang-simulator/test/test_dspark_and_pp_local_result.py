@@ -150,3 +150,66 @@ def test_cpu_compat_neutralizes_dsv4_megamoe_engram_and_preserves_moe_state():
     assert p_ns.engram_config == {"placement": "cpu", "lookup": "auto"}
     assert p_ns.dsv4_attn_backend == "flashmla"
     assert capture_target_moe_state(p_ns) == ("megamoe", 0)
+
+
+def test_eager_bootstrap_handoff_completes_on_first_poll(monkeypatch):
+    """Sender.__init__ and Receiver.send_metadata initiate bootstrap eagerly so
+    Sender.poll() does not incur a guaranteed tick-1 miss when Decode already arrived."""
+    import time
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from sglang.srt.disaggregation.base.conn import KVPoll
+    from sglang.srt.disaggregation.fake.conn import FakeKVReceiver, FakeKVSender
+    from sglang.srt.utils.network import get_free_port
+    from sglang_simulator.simulation.sglang import disaggregation as disagg
+
+    port = get_free_port()
+    d_endpoint = f"ipc://@sglang-sim-test-decode-{port}"
+    par = SimpleNamespace(attn_tp_rank=0, pp_rank=0, pp_size=1, nnodes=1)
+    with (
+        patch("sglang.srt.runtime_context.get_parallel", return_value=par),
+        patch.object(disagg, "_decode_endpoint", return_value=d_endpoint),
+    ):
+        p_server = disagg._PrefillBootstrapServer("127.0.0.1", port)
+        d_server = disagg._DecodeBootstrapServer(d_endpoint)
+        try:
+            Sender, create_receiver = disagg._wall_clock_endpoints(
+                FakeKVSender, FakeKVReceiver
+            )
+            p_mgr = SimpleNamespace(connections={}, estimator=None, page_bytes=0)
+            d_mgr = SimpleNamespace(connections={})
+            room = 900123
+            addr = f"127.0.0.1:{port}"
+
+            # Decode arrives and sends metadata first (eagerly emits b"D").
+            receiver = create_receiver(d_mgr, addr, room)
+            receiver.init(prefill_dp_rank=0)
+            receiver.send_metadata(kv_indices=[0, 1])
+            assert receiver.reply is not None
+            time.sleep(0.01)
+
+            # Prefill constructs Sender (eagerly emits b"P"); first poll must
+            # succeed immediately instead of returning KVPoll.Bootstrapping.
+            sender = Sender(p_mgr, addr, room)
+            assert sender.reply is not None
+            assert sender.poll() == KVPoll.WaitingForInput
+            assert sender.matched is True
+            time.sleep(0.01)
+            assert receiver.poll() == KVPoll.Transferring
+            assert receiver.matched is True
+
+            sender.send(kv_indices=[0, 1])
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if (
+                    sender.poll() == KVPoll.Success
+                    and receiver.poll() == KVPoll.Success
+                ):
+                    break
+                time.sleep(0.002)
+            assert sender.poll() == KVPoll.Success
+            assert receiver.poll() == KVPoll.Success
+        finally:
+            d_server.shutdown()
+            p_server.shutdown()
