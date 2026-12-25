@@ -44,13 +44,25 @@ class SGLangSimulationEngine(Engine):
 
     def __init__(self, **kwargs):
         from msgspec.structs import asdict
-        from sglang_simulator.compat import apply_simulator_server_args
+        from sglang_simulator.compat import (
+            apply_simulator_server_args,
+            attach_target_moe_state,
+            capture_target_moe_state,
+        )
         from sglang_simulator.simulation.manager import ConfigManager
         from sglang_simulator.simulation.sglang.parallel import simulation_server_args
 
         from sglang.srt.server_args import ServerArgs
 
         ConfigManager.load_config()
-        fields = asdict(kwargs["server_args"]) if "server_args" in kwargs else kwargs
+        raw_server_args = kwargs.get("server_args")
+        fields = (
+            asdict(raw_server_args) if raw_server_args is not None else dict(kwargs)
+        )
+        moe_state = capture_target_moe_state(
+            raw_server_args if raw_server_args is not None else fields
+        )
         apply_simulator_server_args(fields)
-        super().__init__(server_args=simulation_server_args(ServerArgs(**fields)))
+        server_args = ServerArgs(**fields)
+        attach_target_moe_state(server_args, moe_state)
+        super().__init__(server_args=simulation_server_args(server_args))

@@ -94,3 +94,59 @@ def test_dspark_swa_sizing_scope_and_draft_layer_transfer_scaling(monkeypatch):
     assert get_transfer_size_per_unit(swa_pool, None, idx_swa) == pytest.approx(
         149760 * 40
     )
+
+
+def test_cpu_compat_neutralizes_dsv4_megamoe_engram_and_preserves_moe_state():
+    from sglang_simulator.compat import (
+        apply_simulator_server_args,
+        capture_target_moe_state,
+    )
+
+    ns = SimpleNamespace(
+        device="cpu",
+        disaggregation_mode="decode",
+        tp_size=16,
+        ep_size=1,
+        moe_a2a_backend="megamoe",
+        moe_runner_backend="flashinfer_trtllm_routed",
+        dsv4_attn_backend="flashmla_mega",
+        engram_config='{"placement": "gpu", "lookup": "peer_read"}',
+        cuda_graph_backend_decode="full",
+        cuda_graph_backend_prefill="disabled",
+        cuda_graph_config=None,
+        enable_waterfill=False,
+        enable_eplb=True,
+        ep_num_redundant_experts=16,
+        ep_dispatch_algorithm="static",
+        init_expert_location="trivial",
+        expert_distribution_recorder_mode=None,
+        expert_balancedness_report_mode="off",
+        flashinfer_a2a_dispatch_type=None,
+        sampling_backend="flashinfer",
+    )
+    apply_simulator_server_args(ns)
+    assert capture_target_moe_state(ns) == ("megamoe", 16)
+    assert ns.ep_size == 16
+    assert ns.moe_a2a_backend == "none"
+    assert ns.dsv4_attn_backend == "flashmla"
+    assert ns.engram_config == '{"placement": "gpu", "lookup": "auto"}'
+    assert ns.cuda_graph_backend_decode is None
+    assert ns.cuda_graph_backend_prefill is None
+    assert ns.enable_eplb is False
+    assert ns.ep_num_redundant_experts == 0
+    assert ns.sampling_backend == "pytorch"
+
+    # Placement="cpu" stays preserved while auto lookup stays untouched.
+    p_ns = SimpleNamespace(
+        device="cpu",
+        disaggregation_mode="prefill",
+        tp_size=4,
+        ep_size=4,
+        moe_a2a_backend="megamoe",
+        dsv4_attn_backend="flashmla_mega",
+        engram_config={"placement": "cpu", "lookup": "auto"},
+    )
+    apply_simulator_server_args(p_ns)
+    assert p_ns.engram_config == {"placement": "cpu", "lookup": "auto"}
+    assert p_ns.dsv4_attn_backend == "flashmla"
+    assert capture_target_moe_state(p_ns) == ("megamoe", 0)

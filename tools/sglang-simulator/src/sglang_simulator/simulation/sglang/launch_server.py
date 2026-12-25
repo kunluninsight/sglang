@@ -6,6 +6,8 @@ from typing import Optional
 
 from sglang_simulator.compat import (
     apply_simulator_server_args,
+    attach_target_moe_state,
+    capture_target_moe_state,
     is_cpu_engine_enabled,
     validate_launch_runtime,
 )
@@ -93,6 +95,7 @@ if __name__ == "__main__":
 
         argv = ConfigArgumentMerger(parser).merge_config_with_args(argv)
     raw_args = parser.parse_args(argv)
+    moe_state = capture_target_moe_state(raw_args)
     apply_simulator_defaults(raw_args, argv)
     simulation_args = SimulationArgs.from_cli_args(raw_args)
 
@@ -104,7 +107,9 @@ if __name__ == "__main__":
 
     ConfigManager.load_config()
     apply_simulator_server_args(raw_args)
-    server_args = simulation_server_args(ServerArgs.from_cli_args(raw_args))
+    raw_server_args = ServerArgs.from_cli_args(raw_args)
+    attach_target_moe_state(raw_server_args, moe_state)
+    server_args = simulation_server_args(raw_server_args)
 
     try:
         # Use the same spawn-safe DP controller and TP workers as the Python engine.

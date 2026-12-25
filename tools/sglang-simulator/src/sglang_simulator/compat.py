@@ -2,6 +2,7 @@
 
 import importlib
 import inspect
+import json
 import os
 from importlib import metadata
 from importlib.util import find_spec
@@ -11,11 +12,49 @@ SIMULATOR_SERVER_ARG_OVERRIDES = {
     "disable_prefill_cuda_graph": True,
 }
 
+# Explicit CUDA graph JSON and per-phase selectors override disable_*_cuda_graph
+# in SGLang's cuda_graph_hook, so clear them on the local mock worker.
+SIMULATOR_CUDA_GRAPH_BACKEND_OVERRIDES = {
+    "cuda_graph_config": None,
+    "cuda_graph_backend_decode": None,
+    "cuda_graph_backend_prefill": None,
+}
+
 CPU_ATTENTION_OVERRIDES = {
     "attention_backend": "torch_native",
     "prefill_attention_backend": "torch_native",
     "decode_attention_backend": "torch_native",
 }
+
+# DeepSeek-V4.1 attention backends that hard-require SM100/SM103 CUDA GPUs.
+_CUDA_ONLY_DSV4_ATTN_BACKENDS = frozenset(("flashmla_mega", "trtllm"))
+
+# DeepSeek-V4.1 Engram lookup modes that hard-require CUDA in deepseek_v4_hook.
+_CUDA_ONLY_ENGRAM_LOOKUPS = frozenset(("peer_read", "reduce_scatter", "all_to_all"))
+
+# GPU-only MoE runner/A2A/EPLB/Waterfill flags neutralized on the CPU mock worker
+# after snapshotting target A2A/redundant-expert intent for Meta model sizing.
+CPU_MOE_OVERRIDES = {
+    "moe_runner_backend": "auto",
+    "moe_a2a_backend": "none",
+    "enable_waterfill": False,
+    "enable_eplb": False,
+    "ep_num_redundant_experts": 0,
+    "ep_dispatch_algorithm": None,
+    "init_expert_location": "trivial",
+    "expert_distribution_recorder_mode": None,
+    "expert_balancedness_report_mode": "off",
+    "flashinfer_a2a_dispatch_type": None,
+}
+
+CPU_SAMPLING_OVERRIDES = {
+    "sampling_backend": "pytorch",
+}
+
+_FALLBACK_A2A_EP_SPANNING_BACKENDS = frozenset(
+    "megamoe deepep deepep_v2 mooncake nixl ascend_fuseep "
+    "flashinfer_nvlink_one_sided flashinfer_megamoe mori pplx ascend_ops".split()
+)
 
 
 # SGLang validates the production backend on prefill. Simulator hooks select
@@ -92,17 +131,119 @@ def validate_pd_simulation_mode() -> None:
         )
 
 
+def _a2a_ep_spanning_backends() -> frozenset[str]:
+    try:
+        from sglang.srt.arg_groups.overrides import _A2A_EP_SPANNING_BACKENDS
+
+        return _A2A_EP_SPANNING_BACKENDS
+    except ImportError:
+        return _FALLBACK_A2A_EP_SPANNING_BACKENDS
+
+
+def _supported_server_args_fields() -> frozenset[str] | None:
+    try:
+        from sglang.srt.server_args import ServerArgs
+    except ImportError:
+        return None
+    fields = getattr(ServerArgs, "__struct_fields__", None)
+    if fields is None:
+        fields = getattr(ServerArgs, "__dataclass_fields__", None)
+    return frozenset(fields) if fields is not None else None
+
+
+def _has_server_option(
+    target, name: str, supported: frozenset[str] | None = None
+) -> bool:
+    if isinstance(target, dict):
+        return name in target or (supported is not None and name in supported)
+    return hasattr(target, name)
+
+
+def _effective_moe_a2a_backend(target):
+    raw = _server_option(target, "moe_a2a_backend")
+    if bool(_server_option(target, "enable_waterfill")) and raw in (None, "none"):
+        return "deepep"
+    return raw
+
+
+def capture_target_moe_state(target) -> tuple[str | None, int]:
+    """Snapshot target (moe_a2a_backend, ep_num_redundant_experts) before CPU neutralization."""
+    if not isinstance(target, dict):
+        existing = getattr(target, "_simulator_moe_state", None)
+        if existing is not None:
+            return existing
+    a2a = _effective_moe_a2a_backend(target)
+    redundant = _server_option(target, "ep_num_redundant_experts")
+    return (None if a2a is None else str(a2a), int(redundant or 0))
+
+
+def attach_target_moe_state(server_args, state: tuple[str | None, int] | None) -> None:
+    """Attach preserved target MoE state for Meta model weight sizing."""
+    if state is not None:
+        server_args._simulator_moe_state = state
+
+
+def _neutralize_engram_config(raw):
+    """Replace CUDA-only Engram lookup modes with 'auto' on CPU, preserving placement."""
+    if raw is None:
+        return None
+    was_str = isinstance(raw, str)
+    if was_str:
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            return raw
+    elif isinstance(raw, dict):
+        parsed = dict(raw)
+    else:
+        return raw
+    if not isinstance(parsed, dict):
+        return raw
+    if parsed.get("lookup") in _CUDA_ONLY_ENGRAM_LOOKUPS:
+        parsed = dict(parsed)
+        parsed["lookup"] = "auto"
+        return json.dumps(parsed) if was_str else parsed
+    return raw
+
+
 def apply_simulator_server_args(target) -> None:
     """Apply simulator-owned values before constructing the final ServerArgs."""
     mode = _server_option(target, "disaggregation_mode")
+    moe_state = capture_target_moe_state(target)
+    supported = _supported_server_args_fields() if isinstance(target, dict) else None
     overrides = SIMULATOR_SERVER_ARG_OVERRIDES.copy()
-    device = (
-        target.get("device")
-        if isinstance(target, dict)
-        else getattr(target, "device", None)
-    )
+    for name, value in SIMULATOR_CUDA_GRAPH_BACKEND_OVERRIDES.items():
+        if _has_server_option(target, name, supported):
+            overrides[name] = value
+    device = _server_option(target, "device")
     if device == "cpu" or is_cpu_engine_enabled():
+        effective_a2a = moe_state[0]
+        tp_size = _server_option(target, "tp_size")
+        ep_size = _server_option(target, "ep_size")
+        if (
+            effective_a2a in _a2a_ep_spanning_backends()
+            and tp_size is not None
+            and int(tp_size) > 0
+            and _has_server_option(target, "ep_size", supported)
+            and ep_size != int(tp_size)
+        ):
+            overrides["ep_size"] = int(tp_size)
         overrides.update(CPU_ATTENTION_OVERRIDES)
+        if (
+            _has_server_option(target, "dsv4_attn_backend", supported)
+            and _server_option(target, "dsv4_attn_backend")
+            in _CUDA_ONLY_DSV4_ATTN_BACKENDS
+        ):
+            overrides["dsv4_attn_backend"] = "flashmla"
+        if _has_server_option(target, "engram_config", supported):
+            raw_engram = _server_option(target, "engram_config")
+            neutral_engram = _neutralize_engram_config(raw_engram)
+            if neutral_engram != raw_engram:
+                overrides["engram_config"] = neutral_engram
+        for mapping in (CPU_MOE_OVERRIDES, CPU_SAMPLING_OVERRIDES):
+            for name, value in mapping.items():
+                if _has_server_option(target, name, supported):
+                    overrides[name] = value
     if mode == "decode":
         overrides.update(SIMULATOR_DECODE_OVERRIDES)
 
@@ -110,6 +251,7 @@ def apply_simulator_server_args(target) -> None:
         target.update(overrides)
         return
 
+    attach_target_moe_state(target, moe_state)
     for name, value in overrides.items():
         setattr(target, name, value)
 
