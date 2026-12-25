@@ -80,6 +80,58 @@ def test_two_phase_validation_errors():
                 "initial_histogram": [0.5, 0.5],
             }
         )
+    with pytest.raises(ValueError, match="cannot combine 'initial_histograms'"):
+        CorrectDraftsDistribution(
+            {
+                "histogram": [1, 1],
+                "initial_steps": 1,
+                "initial_histogram": [1, 0],
+                "initial_histograms": [[1, 0]],
+            }
+        )
+    with pytest.raises(ValueError, match="nonempty initial_histograms"):
+        CorrectDraftsDistribution({"histogram": [1, 1], "initial_histograms": []})
+    with pytest.raises(ValueError, match="match steady width"):
+        CorrectDraftsDistribution(
+            {"histogram": [1, 1, 1], "initial_histograms": [[1, 0, 0], [1, 0]]}
+        )
+
+
+def test_per_step_initial_histograms_ramp_to_steady_state():
+    dist = CorrectDraftsDistribution(
+        {
+            "initial_histograms": [
+                [1, 0, 0, 0],
+                [0, 1, 0, 0],
+                [0, 0, 1, 0],
+            ],
+            "histogram": [0, 0, 0, 1],
+        },
+        seed=11,
+    )
+    assert dist.max_correct_drafts == 3
+    r1, r2 = SimpleNamespace(), SimpleNamespace()
+    assert [dist.sample(3, r1) for _ in range(6)] == [0, 1, 2, 3, 3, 3]
+    assert [dist.sample(3, r2) for _ in range(4)] == [0, 1, 2, 3]
+    with pytest.raises(ValueError, match="requires a request"):
+        dist.sample(3)
+
+
+def test_bic_draft_profile_selects_per_step_and_falls_back_to_pooled():
+    from sglang_simulator.tools.train_ml_time_predictor.draft_profile import (
+        fit_draft_profile,
+    )
+
+    stationary = [[6] * 10 for _ in range(40)]
+    fit_stat = fit_draft_profile(stationary, width=6, min_step_samples=20)
+    assert fit_stat.kind == "pooled"
+
+    ramping = [[1, 3, 6, 6, 6, 6, 6, 6] for _ in range(60)]
+    fit_ramp = fit_draft_profile(ramping, width=6, min_step_samples=20)
+    assert fit_ramp.kind == "per_step"
+    assert len(fit_ramp.config["initial_histograms"]) == 2
+    assert fit_ramp.config["initial_histograms"][0] == [60, 0, 0, 0, 0, 0]
+    assert fit_ramp.config["initial_histograms"][1] == [0, 0, 60, 0, 0, 0]
 
 
 @pytest.mark.parametrize(
@@ -198,3 +250,46 @@ def test_simulation_server_args_supports_dflash(monkeypatch):
     )
     with pytest.raises(ValueError, match="NEXTN/EAGLE/DFLASH"):
         parallel_mod.simulation_server_args(bad_algo)
+
+
+def test_simulation_server_args_supports_dspark(monkeypatch):
+    from sglang_simulator.simulation.manager import ConfigManager
+    from sglang_simulator.simulation.sglang import parallel as parallel_mod
+
+    dist = CorrectDraftsDistribution([1, 2, 1, 2, 1, 20], seed=0)
+    assert dist.max_correct_drafts == 5
+    monkeypatch.setattr(
+        ConfigManager,
+        "get_correct_drafts_distribution",
+        classmethod(lambda cls, seed=0: dist),
+    )
+    monkeypatch.setattr(parallel_mod, "_simulation_parallel_args", lambda args: args)
+
+    args = SimpleNamespace(
+        speculative_algorithm="DSPARK",
+        speculative_eagle_topk=None,
+        speculative_num_steps=None,
+        speculative_num_draft_tokens=None,
+        speculative_dspark_block_size=5,
+        speculative_draft_model_path="/tmp/dspark",
+        enable_mixed_chunk=True,
+    )
+    resolved = parallel_mod.simulation_server_args(args)
+    assert resolved._simulator_verify_width == 6
+    assert resolved._simulator_spec_algorithm == "DSPARK"
+    assert resolved.speculative_algorithm is None
+    assert resolved.speculative_dspark_block_size is None
+    assert resolved.speculative_draft_model_path is None
+    assert resolved.enable_mixed_chunk is False
+
+    too_narrow = SimpleNamespace(
+        speculative_algorithm="DSPARK",
+        speculative_eagle_topk=None,
+        speculative_num_steps=None,
+        speculative_num_draft_tokens=None,
+        speculative_dspark_block_size=4,
+        speculative_draft_model_path="/tmp/dspark",
+        enable_mixed_chunk=False,
+    )
+    with pytest.raises(ValueError, match="Speculative verify width"):
+        parallel_mod.simulation_server_args(too_narrow)
