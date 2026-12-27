@@ -5,13 +5,15 @@ clock. In BLOCKING the Prefill bootstrap server times each send and the Decode
 bootstrap server reports concurrent arrivals from all Prefills.
 """
 
+import json
 import math
 import os
 import struct
 import threading
 import time
+import urllib.request
 from collections import Counter, OrderedDict, deque
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 import zmq
@@ -203,6 +205,12 @@ class _PrefillBootstrapServer(_FakeBootstrapServer):
         from sglang.srt.utils.network import NetworkAddress
 
         self.per_rank = _per_rank_bandwidth()
+        try:
+            from sglang.srt.runtime_context import get_serving
+
+            self.http_port = get_serving().port
+        except Exception:
+            self.http_port = None
         self._listen(NetworkAddress(host, port).to_tcp(), self._serve)
 
     def _serve(self):
@@ -238,6 +246,9 @@ class _PrefillBootstrapServer(_FakeBootstrapServer):
             peer, op, room, *payload = frames
             # The socket wait consumed wall time at the previous rates.
             link.advance(time.monotonic())
+            if op == b"http_port":
+                self._send(peer, room, str(self.http_port or 0).encode())
+                continue
             if op == b"load" and len(payload) == 1:
                 count = int.from_bytes(payload[0], "big")
                 if count:
@@ -319,6 +330,19 @@ def _try_send(socket, frames):
     except zmq.Again:
         return False
     return True
+
+
+def _query_prefill_http_port(address: str, timeout_ms: int = 5000) -> int:
+    sock = _connect(address)
+    try:
+        if not _try_send(sock, [b"http_port", b"0"]):
+            return 0
+        if not sock.poll(timeout_ms):
+            return 0
+        _, port_bytes = sock.recv_multipart()
+        return int(port_bytes.decode())
+    finally:
+        sock.close(linger=0)
 
 
 class _DecodeBootstrapServer(_FakeBootstrapServer):
@@ -728,6 +752,7 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
         if address.host == FAKE_BOOTSTRAP_HOST:
             return fake_receiver(mgr, bootstrap_addr, bootstrap_room)
         receiver = Receiver(mgr, bootstrap_addr, bootstrap_room)
+        receiver.bootstrap_addr = bootstrap_addr
         receiver.connect(mgr, address.to_tcp(), bootstrap_room, b"D")
         return receiver
 
@@ -825,6 +850,8 @@ def install_transport_hooks():
             self.pp_local_result = False
             if blocking:
                 self.connections = {}
+                self._prefill_http_ports = {}
+                self._recompute_executor = None
                 if disaggregation_mode.value == "prefill":
                     self.pp_local_result = _pp_local_result_active()
                     self.estimator = None
@@ -842,6 +869,54 @@ def install_transport_hooks():
                         self.estimator = KVTransferEstimator(
                             config, nominal * 1e9 if nominal else None
                         )
+
+        def submit_prefill_recompute(self, kv_receiver, payload: dict) -> None:
+            from sglang.srt.runtime_context import get_parallel
+            from sglang.srt.utils.network import NetworkAddress
+
+            parallel = get_parallel()
+            if (
+                parallel.attn_tp_rank != 0
+                or getattr(parallel, "attn_cp_rank", 0) != 0
+                or parallel.pp_rank != 0
+            ):
+                return
+            if self._recompute_executor is None:
+                self._recompute_executor = ThreadPoolExecutor(
+                    max_workers=4, thread_name_prefix="sim-rebootstrap"
+                )
+            bootstrap_addr = kv_receiver.bootstrap_addr
+
+            def _run():
+                try:
+                    addr = NetworkAddress.parse(bootstrap_addr)
+                    http_port = self._prefill_http_ports.get(bootstrap_addr)
+                    if not http_port:
+                        http_port = _query_prefill_http_port(addr.to_tcp())
+                        if http_port:
+                            self._prefill_http_ports[bootstrap_addr] = http_port
+                    if not http_port:
+                        raise RuntimeError(
+                            f"Cannot resolve simulated prefill HTTP port for {bootstrap_addr}"
+                        )
+                    url = (
+                        NetworkAddress(addr.host, http_port).to_url().rstrip("/")
+                        + "/generate"
+                    )
+                    req = urllib.request.Request(
+                        url,
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=300) as resp:
+                        if resp.status >= 400:
+                            raise RuntimeError(f"status={resp.status}")
+                        resp.read()
+                except Exception:
+                    kv_receiver.abort()
+
+            self._recompute_executor.submit(_run)
 
     # The fake manager and KV layout are shared. Only live, paired requests
     # need endpoints that gate completion on the wall-clock link model.
@@ -972,6 +1047,24 @@ class C_DecodeReceiverHook(BaseHook):
             return original_add(self, req, *args, **kwargs)
 
         target.add = wrapped_add
+
+        if blocking and hasattr(target, "_submit_prefill_recompute"):
+            original_recompute = target._submit_prefill_recompute
+
+            def wrapped_submit_prefill_recompute(self, decode_req):
+                from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
+
+                if decode_req.req.bootstrap_host == FAKE_BOOTSTRAP_HOST:
+                    return
+                if hasattr(self.kv_manager, "submit_prefill_recompute"):
+                    self.kv_manager.submit_prefill_recompute(
+                        decode_req.kv_receiver,
+                        decode_req.req.build_rebootstrap_payload(),
+                    )
+                    return
+                return original_recompute(self, decode_req)
+
+            target._submit_prefill_recompute = wrapped_submit_prefill_recompute
 
 
 class C_DecodeTransferQueueHook(BaseHook):
