@@ -323,7 +323,41 @@ def _step_row(batch: Any, parallel: Any, *, pending_lengths: bool = False) -> di
     return row
 
 
-def _timed_generation(forward: Any) -> Any:
+def _attach_step_metadata(
+    scheduler: Any,
+    batch: Any,
+    result: Any,
+    row: dict[str, Any],
+    *,
+    include_accept_lens: bool,
+) -> None:
+    requests = batch.reqs or ()
+    if not requests:
+        return
+    is_decode_mode = bool(
+        batch.forward_mode.is_decode() or int(batch.forward_mode) in (5, 6)
+    )
+    if is_decode_mode:
+        width = _resolve_verify_width(scheduler, result)
+        if width is not None:
+            row["verify_width"] = width
+        if include_accept_lens:
+            accepted = getattr(result, "accept_lens", None)
+            if accepted is not None:
+                values = (
+                    accepted.tolist() if hasattr(accepted, "tolist") else list(accepted)
+                )
+                row["accept_lens"] = [int(t) for t in values[: len(requests)]]
+    seq = COLLECTION_STATE.next_batch_seq
+    COLLECTION_STATE.next_batch_seq += 1
+    COLLECTION_STATE.pending_batches[seq] = row
+    try:
+        batch._sim_collect_seq = seq
+    except (AttributeError, TypeError):
+        pass
+
+
+def _timed_generation(forward: Any, scheduler: Any) -> Any:
     """Time the outer worker, including speculative verify and draft work."""
     import torch
     from sglang.srt.managers.utils import is_health_check_generate_req
@@ -348,6 +382,7 @@ def _timed_generation(forward: Any) -> Any:
         if parallel.attn_dp_enabled:
             row["step_id"] = batch.forward_iter
         row["timing_source"] = "cuda_event_worker_forward"
+        row["host_wall"] = time.time()
         start = torch.cuda.Event(enable_timing=True)
         end = torch.cuda.Event(enable_timing=True)
         if state.anchor_event is None:
@@ -356,6 +391,11 @@ def _timed_generation(forward: Any) -> Any:
         start.record()
         result = forward(batch, *args, **kwargs)
         end.record()
+        # Keep cuda-event timing non-blocking: skip GPU accept_lens readout here;
+        # process_batch_result populates committed counts after host sync.
+        _attach_step_metadata(
+            scheduler, batch, result, row, include_accept_lens=False
+        )
         state.pending.append(PendingForward(row, start, end, seq_lens))
         return result
 
@@ -549,7 +589,7 @@ class SchedulerCollectionHook(BaseHook):
                 if not getattr(self, "_collection_worker_wrapped", False):
                     worker = self.model_worker
                     worker.forward_batch_generation = _timed_generation(
-                        worker.forward_batch_generation
+                        worker.forward_batch_generation, self
                     )
                     self._collection_worker_wrapped = True
                 return original_run(self, batch, *args, **kwargs)
@@ -577,28 +617,10 @@ class SchedulerCollectionHook(BaseHook):
                 iter_latency=end - start,
                 host_wall=scheduled_time,
             )
-            is_decode_mode = bool(
-                batch.forward_mode.is_decode() or int(batch.forward_mode) in (5, 6)
-            )
-            if requests and is_decode_mode:
-                width = _resolve_verify_width(self, result)
-                if width is not None:
-                    row["verify_width"] = width
-            accepted = getattr(result, "accept_lens", None)
-            if accepted is not None and requests and is_decode_mode:
-                values = (
-                    accepted.tolist() if hasattr(accepted, "tolist") else list(accepted)
-                )
-                row["accept_lens"] = [int(t) for t in values[: len(requests)]]
-            seq = COLLECTION_STATE.next_batch_seq
-            COLLECTION_STATE.next_batch_seq += 1
             COLLECTION_STATE.schedule_batches.append(row)
-            if requests:
-                COLLECTION_STATE.pending_batches[seq] = row
-                try:
-                    batch._sim_collect_seq = seq
-                except (AttributeError, TypeError):
-                    pass
+            _attach_step_metadata(
+                self, batch, result, row, include_accept_lens=True
+            )
             return result
 
         @wraps(original_result)

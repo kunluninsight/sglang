@@ -50,6 +50,7 @@ def test_collection_hook_correlates_interleaved_pp_batches_and_verify_width(
         "sglang.srt.managers.utils",
         SimpleNamespace(is_health_check_generate_req=lambda req: False),
     )
+    monkeypatch.setenv(hooks.COLLECTION_TIMING_ENV, "host")
     monkeypatch.setattr(hooks, "_synchronize_device", lambda: None)
     state = hooks.CollectionState()
     monkeypatch.setattr(hooks, "COLLECTION_STATE", state)
@@ -102,3 +103,80 @@ def test_collection_hook_correlates_interleaved_pp_batches_and_verify_width(
     )
     assert fit.num_steps == 2
     assert fit.config == [0, 1, 1] + [0] * ((expected_width or 4) - 3)
+
+
+def test_cuda_event_collection_preserves_verify_width_and_pending_correlation(
+    monkeypatch,
+):
+    class FakeEvent:
+        def __init__(self, enable_timing=False):
+            self.t = 0.0
+
+        def record(self):
+            self.t = 1.0
+
+        def query(self):
+            return True
+
+        def elapsed_time(self, other):
+            return 2.5
+
+    class Worker:
+        def forward_batch_generation(self, batch):
+            return SimpleNamespace(speculative_num_draft_tokens=4)
+
+    class Scheduler:
+        spec_algorithm = SpeculativeAlgorithm.EAGLE
+        process_input_requests = init_profiler = None
+
+        def __init__(self):
+            self.model_worker = Worker()
+
+        def run_batch(self, batch):
+            return self.model_worker.forward_batch_generation(batch)
+
+        def process_batch_result(self, batch, committed):
+            for req in batch.reqs:
+                req.output_ids.extend([1] * committed)
+                req.spec_verify_ct += 1
+
+    monkeypatch.setenv(hooks.COLLECTION_TIMING_ENV, "cuda-event")
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.managers.utils",
+        SimpleNamespace(is_health_check_generate_req=lambda req: False),
+    )
+    import torch
+
+    monkeypatch.setattr(torch.cuda, "Event", FakeEvent)
+    state = hooks.CollectionState()
+    monkeypatch.setattr(hooks, "COLLECTION_STATE", state)
+    state.start()
+    hooks.SchedulerCollectionHook.hook(Scheduler)
+    sched = Scheduler()
+    sched.server_args = ServerArgs(
+        model_path="dummy",
+        speculative_algorithm="EAGLE",
+        speculative_num_draft_tokens=4,
+    )
+    ctx = RuntimeContext(parallel=ParallelContext())
+    ctx.set_server_args(sched.server_args)
+    batch = SimpleNamespace(
+        reqs=[SimpleNamespace(rid="R1", output_ids=[], spec_verify_ct=0)],
+        forward_mode=ForwardMode.DECODE,
+        seq_lens_cpu=SimpleNamespace(tolist=lambda: [16]),
+    )
+    with (
+        use_context(ctx),
+        ctx.parallel.override(attn_dp_enabled=False, pp_size=1, pp_rank=0),
+    ):
+        sched.run_batch(batch)
+        sched.process_batch_result(SimpleNamespace(reqs=batch.reqs), 3)
+
+    assert len(state.schedule_batches) == 1
+    row = state.schedule_batches[0]
+    assert row["timing_source"] == "cuda_event_worker_forward"
+    assert row["verify_width"] == 4
+    assert row["committed"] == [3]
+    assert row["verify_ct"] == [1]
+    assert "result_wall" in row

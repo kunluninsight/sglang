@@ -55,7 +55,7 @@ def test_pp_handoff_and_timeout_are_isolated_by_room(monkeypatch):
     parallel = get_parallel()
 
     # Two Prefill stages share one control peer with one Decode stage.
-    with parallel.override(attn_tp_rank=0, pp_rank=1, pp_size=2):
+    with parallel.override(attn_tp_rank=0, attn_dp_rank=0, pp_rank=1, pp_size=2):
         follower = sender(prefill, addr, 101)
         assert follower.connection is None
         assert follower.poll() == KVPoll.WaitingForInput
@@ -142,7 +142,7 @@ def test_pp_local_result_sender_routes_waves_and_finish_from_last_stage(monkeypa
     monkeypatch.setattr(pd, "_connect", socket)
     monkeypatch.setattr(pd, "_decode_endpoint", lambda: "decode")
     sender, _ = pd._wall_clock_endpoints(FakeKVSender, FakeKVReceiver)
-    estimator = Mock(alpha=0.0, bandwidth=1e9)
+    estimator = Mock(alpha=0.0, bandwidth=1e9, handoff=None)
     estimator.est_excursion.return_value = 0.0
     prefill = SimpleNamespace(
         connections={}, estimator=estimator, page_bytes=20 * 10**6, pp_local_result=True
@@ -150,7 +150,7 @@ def test_pp_local_result_sender_routes_waves_and_finish_from_last_stage(monkeypa
     addr = "127.0.0.1:8999"
     parallel = get_parallel()
 
-    with parallel.override(attn_tp_rank=0, pp_rank=0, pp_size=2):
+    with parallel.override(attn_tp_rank=0, attn_dp_rank=0, pp_rank=0, pp_size=2):
         leader = sender(prefill, addr, 202)
         leader.send([0], send_aux=False, indices_event=object())
         # Under PP_PD_LOCAL_RESULT, PP0 defers wave accounting to the last stage.
@@ -159,7 +159,7 @@ def test_pp_local_result_sender_routes_waves_and_finish_from_last_stage(monkeypa
             for call in leader.connection.socket.send_multipart.call_args_list
         )
 
-    with parallel.override(attn_tp_rank=0, pp_rank=1, pp_size=2):
+    with parallel.override(attn_tp_rank=0, attn_dp_rank=0, pp_rank=1, pp_size=2):
         last_stage = sender(prefill, addr, 202)
         last_stage.send([0], send_aux=True, indices_event=object())
         last_stage.notify_last_stage_done()
@@ -201,7 +201,7 @@ def test_pp_local_result_backpressure_retries_in_order_and_aborts_on_timeout(
             replies=replies,
         )
 
-    estimator = Mock(alpha=0.0, bandwidth=1e9)
+    estimator = Mock(alpha=0.0, bandwidth=1e9, handoff=None)
     estimator.est_excursion.return_value = 0.0
     parallel = get_parallel()
     addr = "127.0.0.1:8997"
@@ -215,7 +215,7 @@ def test_pp_local_result_backpressure_retries_in_order_and_aborts_on_timeout(
     prefill = SimpleNamespace(
         connections={}, estimator=estimator, page_bytes=20 * 10**6, pp_local_result=True
     )
-    with parallel.override(attn_tp_rank=0, pp_rank=1, pp_size=2):
+    with parallel.override(attn_tp_rank=0, attn_dp_rank=0, pp_rank=1, pp_size=2):
         last_stage = sender(prefill, addr, 301)
         last_stage.send([0], send_aux=True)
         assert sock1.sent == []
@@ -231,7 +231,7 @@ def test_pp_local_result_backpressure_retries_in_order_and_aborts_on_timeout(
     prefill2 = SimpleNamespace(
         connections={}, estimator=estimator, page_bytes=20 * 10**6, pp_local_result=True
     )
-    with parallel.override(attn_tp_rank=0, pp_rank=1, pp_size=2):
+    with parallel.override(attn_tp_rank=0, attn_dp_rank=0, pp_rank=1, pp_size=2):
         last_stage2 = sender(prefill2, addr, 302)
         last_stage2.send([0], send_aux=True)
         last_stage2.notify_last_stage_done()
@@ -248,7 +248,7 @@ def test_pp_local_result_backpressure_retries_in_order_and_aborts_on_timeout(
     prefill3 = SimpleNamespace(
         connections={}, estimator=estimator, page_bytes=20 * 10**6, pp_local_result=True
     )
-    with parallel.override(attn_tp_rank=0, pp_rank=1, pp_size=2):
+    with parallel.override(attn_tp_rank=0, attn_dp_rank=0, pp_rank=1, pp_size=2):
         last_stage3 = sender(prefill3, addr, 303)
         last_stage3.send([0], send_aux=True)
         assert sock3.sent == []
