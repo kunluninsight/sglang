@@ -27,6 +27,12 @@ CPU_ATTENTION_OVERRIDES = {
     "decode_attention_backend": "torch_native",
 }
 
+# DeepSeek-V4.1 attention backends that hard-require SM100/SM103 CUDA GPUs.
+_CUDA_ONLY_DSV4_ATTN_BACKENDS = frozenset(("flashmla_mega", "trtllm"))
+
+# DeepSeek-V4.1 Engram lookup modes that hard-require CUDA in deepseek_v4_hook.
+_CUDA_ONLY_ENGRAM_LOOKUPS = frozenset(("peer_read", "reduce_scatter", "all_to_all"))
+
 # GPU-only MoE runner / A2A / EPLB / Waterfill runtime options are neutralized
 # as a cohesive group on the local CPU mock worker while their original target
 # values remain preserved on ServerArgs._simulator_execution.
@@ -296,6 +302,28 @@ def attach_target_execution_config(server_args, execution) -> None:
         server_args._simulator_execution = execution
 
 
+def _neutralize_engram_config(raw):
+    """Replace CUDA-only Engram lookup modes with 'auto' on CPU, preserving placement."""
+    if raw is None:
+        return None
+    was_str = isinstance(raw, str)
+    if was_str:
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            return raw
+    elif isinstance(raw, dict):
+        parsed = dict(raw)
+    else:
+        return raw
+    if not isinstance(parsed, dict):
+        return raw
+    if parsed.get("lookup") in _CUDA_ONLY_ENGRAM_LOOKUPS:
+        parsed["lookup"] = "auto"
+        return json.dumps(parsed) if was_str else parsed
+    return raw
+
+
 def apply_simulator_server_args(target) -> None:
     """Apply simulator-owned values before constructing the final ServerArgs."""
     mode = _server_option(target, "disaggregation_mode")
@@ -326,6 +354,13 @@ def apply_simulator_server_args(target) -> None:
             for name, value in mapping.items():
                 if _has_server_option(target, name, supported):
                     overrides[name] = value
+        if _server_option(target, "dsv4_attn_backend") in _CUDA_ONLY_DSV4_ATTN_BACKENDS:
+            overrides["dsv4_attn_backend"] = "flashmla"
+        raw_engram = _server_option(target, "engram_config")
+        if raw_engram is not None:
+            neut_engram = _neutralize_engram_config(raw_engram)
+            if neut_engram != raw_engram:
+                overrides["engram_config"] = neut_engram
     if mode == "decode":
         overrides.update(SIMULATOR_DECODE_OVERRIDES)
 
