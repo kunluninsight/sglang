@@ -429,3 +429,100 @@ def test_draft_profile_rejects_conflicting_width(tmp_path, recorded, committed):
     path.write_text(json.dumps(row))
     with pytest.raises(ValueError, match="verify_width"):
         fit_draft_profile_from_root(path, width=4)
+
+
+def test_step_ranges_and_step_profiles_distribution():
+    dist = CorrectDraftsDistribution(
+        {
+            "step_ranges": [
+                {"end_step": 2, "histogram": [1, 0, 0, 0]},
+                {"end_step": 5, "histogram": [0, 1, 0, 0]},
+            ],
+            "histogram": [0, 0, 0, 1],
+        },
+        seed=5,
+    )
+    assert dist.max_correct_drafts == 3
+    req = SimpleNamespace()
+    assert [dist.sample(3, req) for _ in range(7)] == [0, 0, 1, 1, 1, 3, 3]
+    # Zero-cap calls must not advance step counter.
+    r_cap = SimpleNamespace()
+    assert dist.sample(0, r_cap) == 0
+    assert [dist.sample(3, r_cap) for _ in range(3)] == [0, 0, 1]
+
+    prof = CorrectDraftsDistribution(
+        {
+            "step_profiles": [
+                {
+                    "step_ranges": [{"end_step": 2, "histogram": [1, 0, 0, 0]}],
+                    "histogram": [0, 1, 0, 0],
+                },
+                {
+                    "step_ranges": [{"end_step": 2, "histogram": [0, 0, 1, 0]}],
+                    "histogram": [0, 0, 0, 1],
+                },
+            ]
+        },
+        seed=9,
+    )
+    assert prof.max_correct_drafts == 3
+    r1, r2 = SimpleNamespace(), SimpleNamespace()
+    s1 = [prof.sample(3, r1) for _ in range(4)]
+    s2 = [prof.sample(3, r2) for _ in range(4)]
+    assert {tuple(s1), tuple(s2)} == {(0, 0, 1, 1), (2, 2, 3, 3)}
+
+    with pytest.raises(ValueError, match="cannot combine 'step_profiles'"):
+        CorrectDraftsDistribution({"step_profiles": [{"histogram": [1, 1]}], "histogram": [1, 1]})
+    with pytest.raises(ValueError, match="strictly increasing"):
+        CorrectDraftsDistribution(
+            {
+                "step_ranges": [
+                    {"end_step": 4, "histogram": [1, 0]},
+                    {"end_step": 4, "histogram": [0, 1]},
+                ],
+                "histogram": [1, 1],
+            }
+        )
+
+
+def test_bic_draft_profile_selects_step_ranges_and_step_profiles():
+    import random
+    from sglang_simulator.tools.train_ml_time_predictor.draft_profile import (
+        fit_draft_profile,
+    )
+
+    # Homogeneous long-ramping workload (still ramping past step 12) -> step_ranges, NOT step_profiles.
+    rng = random.Random(42)
+    homog_long = []
+    for _ in range(160):
+        seq = []
+        for s in range(60):
+            if s < 12:
+                seq.append(1 if rng.random() < 0.7 else 2)
+            elif s < 20:
+                seq.append(3 if rng.random() < 0.7 else 4)
+            elif s < 36:
+                seq.append(5 if rng.random() < 0.7 else 4)
+            else:
+                seq.append(6 if rng.random() < 0.8 else 5)
+        homog_long.append(seq)
+    fit_homog = fit_draft_profile(homog_long, width=6, min_step_samples=30)
+    assert fit_homog.kind == "step_ranges"
+    assert any(r["end_step"] > 12 for r in fit_homog.config["step_ranges"])
+
+    # Heterogeneous two-population workload -> step_profiles with K=2.
+    hetero = []
+    for i in range(160):
+        low = i < 80
+        seq = []
+        for s in range(60):
+            if s < 12:
+                seq.append(1 if low else 3)
+            elif s < 36:
+                seq.append(2 if low else 5)
+            else:
+                seq.append(3 if low else 6)
+        hetero.append(seq)
+    fit_hetero = fit_draft_profile(hetero, width=6, min_step_samples=30)
+    assert fit_hetero.kind == "step_profiles"
+    assert len(fit_hetero.config["step_profiles"]) == 2

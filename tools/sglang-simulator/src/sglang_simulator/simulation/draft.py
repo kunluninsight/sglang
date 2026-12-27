@@ -13,6 +13,8 @@ class CorrectDraftsDistribution:
             "initial_steps",
             "initial_histogram",
             "initial_histograms",
+            "step_ranges",
+            "step_profiles",
         }
     )
 
@@ -26,6 +28,12 @@ class CorrectDraftsDistribution:
         # Unified per-step prefix slot tables; both initial_steps+initial_histogram
         # and initial_histograms normalize into this single representation at parse time.
         self._prefix_slots: tuple[tuple[int, ...], ...] = ()
+        # Compact step-range tables: tuple of (end_step_exclusive, slots).
+        self._step_range_slots: tuple[tuple[int, tuple[int, ...]], ...] = ()
+        # Per-request step-range profiles: tuple of (step_range_slots, tail_slots).
+        self._step_profile_slots: tuple[
+            tuple[tuple[tuple[int, tuple[int, ...]], ...], tuple[int, ...]], ...
+        ] = ()
         if not self.enabled:
             return
         if isinstance(distribution, dict):
@@ -42,6 +50,18 @@ class CorrectDraftsDistribution:
             )
         has_hist = "histogram" in distribution
         has_profiles = "request_profiles" in distribution
+        has_step_profiles = "step_profiles" in distribution
+
+        if has_step_profiles:
+            if len(distribution) != 1:
+                raise ValueError(
+                    "spec_correct_drafts_histogram cannot combine 'step_profiles' "
+                    "with other keys"
+                )
+            width = self._parse_step_profiles(distribution["step_profiles"])
+            self.max_correct_drafts = width - 1
+            return
+
         if has_hist == has_profiles:
             raise ValueError(
                 "spec_correct_drafts_histogram dict requires exactly one of "
@@ -66,8 +86,88 @@ class CorrectDraftsDistribution:
             self.slots = self._build_slots(histogram)
             width = len(histogram)
 
-        self._prefix_slots = self._parse_prefix_slots(distribution, width)
+        has_ranges = "step_ranges" in distribution
+        has_prefix = any(
+            k in distribution
+            for k in ("initial_steps", "initial_histogram", "initial_histograms")
+        )
+        if has_ranges and has_prefix:
+            raise ValueError(
+                "spec_correct_drafts_histogram cannot combine 'step_ranges' "
+                "with initial step keys"
+            )
+        if has_ranges:
+            self._step_range_slots = self._parse_step_ranges(
+                distribution["step_ranges"], width
+            )
+        else:
+            self._prefix_slots = self._parse_prefix_slots(distribution, width)
         self.max_correct_drafts = width - 1
+
+    def _parse_step_ranges(
+        self, raw_ranges, width: int
+    ) -> tuple[tuple[int, tuple[int, ...]], ...]:
+        if not isinstance(raw_ranges, list) or not raw_ranges:
+            raise ValueError(
+                "spec_correct_drafts_histogram requires a nonempty step_ranges array"
+            )
+        parsed = []
+        prev_end = 0
+        for entry in raw_ranges:
+            if not isinstance(entry, dict) or set(entry) != {"end_step", "histogram"}:
+                raise ValueError(
+                    "spec_correct_drafts_histogram step_ranges entries require "
+                    "'end_step' and 'histogram'"
+                )
+            end_step = entry["end_step"]
+            if type(end_step) is not int or end_step <= prev_end:
+                raise ValueError(
+                    "spec_correct_drafts_histogram step_ranges end_step must be "
+                    "strictly increasing positive ints"
+                )
+            hist = entry["histogram"]
+            slots = self._build_slots(hist)
+            if len(hist) != width:
+                raise ValueError(
+                    "spec_correct_drafts_histogram step_ranges histograms must match steady width"
+                )
+            parsed.append((end_step, slots))
+            prev_end = end_step
+        return tuple(parsed)
+
+    def _parse_step_profiles(self, raw_profiles) -> int:
+        if not isinstance(raw_profiles, list) or not raw_profiles:
+            raise ValueError(
+                "spec_correct_drafts_histogram requires a nonempty step_profiles array"
+            )
+        width = None
+        parsed_profiles = []
+        for entry in raw_profiles:
+            if not isinstance(entry, dict) or "histogram" not in entry:
+                raise ValueError(
+                    "spec_correct_drafts_histogram step_profiles entries require 'histogram'"
+                )
+            unknown = set(entry) - {"histogram", "step_ranges"}
+            if unknown:
+                raise ValueError(
+                    f"spec_correct_drafts_histogram step_profiles entry has unsupported keys: {sorted(unknown)}"
+                )
+            hist = entry["histogram"]
+            tail_slots = self._build_slots(hist)
+            if width is None:
+                width = len(hist)
+            elif len(hist) != width:
+                raise ValueError(
+                    "spec_correct_drafts_histogram step_profiles must have equal width"
+                )
+            ranges = (
+                self._parse_step_ranges(entry["step_ranges"], width)
+                if "step_ranges" in entry
+                else ()
+            )
+            parsed_profiles.append((ranges, tail_slots))
+        self._step_profile_slots = tuple(parsed_profiles)
+        return width
 
     def _parse_prefix_slots(
         self, distribution: dict, width: int
@@ -151,6 +251,31 @@ class CorrectDraftsDistribution:
             for _ in range(count)
         )
 
+    def _next_profile_index(self, req, count: int) -> int:
+        if req is None:
+            raise ValueError("sampling a request profile requires a request")
+        index = req.__dict__.get("_sim_draft_profile_index")
+        if index is None:
+            # Sample without replacement within each cycle so small workloads
+            # include the calibrated share of low-acceptance requests.
+            if not self._remaining_profile_indices:
+                self._remaining_profile_indices = list(range(count))
+                self._rng.shuffle(self._remaining_profile_indices)
+            index = self._remaining_profile_indices.pop()
+            req._sim_draft_profile_index = index
+        return index
+
+    @staticmethod
+    def _select_range_slots(
+        step: int,
+        ranges: tuple[tuple[int, tuple[int, ...]], ...],
+        tail: tuple[int, ...],
+    ) -> tuple[int, ...]:
+        for end_step, range_slots in ranges:
+            if step < end_step:
+                return range_slots
+        return tail
+
     def sample(self, max_correct_drafts: int, req=None) -> int:
         """Sample correct drafts for one verify step.
 
@@ -160,7 +285,22 @@ class CorrectDraftsDistribution:
         """
         if not self.enabled or max_correct_drafts == 0:
             return 0
-        if self._prefix_slots:
+        if self._step_profile_slots:
+            index = self._next_profile_index(req, len(self._step_profile_slots))
+            step = req.__dict__.get("_sim_draft_step", 0)
+            req._sim_draft_step = step + 1
+            ranges, tail = self._step_profile_slots[index]
+            slots = self._select_range_slots(step, ranges, tail)
+            return min(self._rng.choice(slots), max_correct_drafts)
+        if self._step_range_slots:
+            if req is None:
+                raise ValueError("sampling an initial histogram requires a request")
+            step = req.__dict__.get("_sim_draft_step", 0)
+            req._sim_draft_step = step + 1
+            for end_step, range_slots in self._step_range_slots:
+                if step < end_step:
+                    return min(self._rng.choice(range_slots), max_correct_drafts)
+        elif self._prefix_slots:
             if req is None:
                 raise ValueError("sampling an initial histogram requires a request")
             step = req.__dict__.get("_sim_draft_step", 0)
@@ -171,18 +311,6 @@ class CorrectDraftsDistribution:
                 )
         slots = self.slots
         if self._profile_slots:
-            if req is None:
-                raise ValueError("sampling a request profile requires a request")
-            index = req.__dict__.get("_sim_draft_profile_index")
-            if index is None:
-                # Sample without replacement within each cycle so small workloads
-                # include the calibrated share of low-acceptance requests.
-                if not self._remaining_profile_indices:
-                    self._remaining_profile_indices = list(
-                        range(len(self._profile_slots))
-                    )
-                    self._rng.shuffle(self._remaining_profile_indices)
-                index = self._remaining_profile_indices.pop()
-                req._sim_draft_profile_index = index
+            index = self._next_profile_index(req, len(self._profile_slots))
             slots = self._profile_slots[index]
         return min(self._rng.choice(slots), max_correct_drafts)

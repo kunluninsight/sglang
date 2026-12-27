@@ -25,7 +25,7 @@ _PP_RANK_RE = re.compile(r"(?:^|[.-])PP(\d+)(?:[.-]|$)")
 class DraftProfileFit:
     """Selected speculative acceptance profile ready for ``spec_correct_drafts_histogram``."""
 
-    kind: str  # "pooled", "two_phase", or "per_step"
+    kind: str  # "pooled", "two_phase", "per_step", "step_ranges", or "step_profiles"
     config: list[int] | dict
     width: int
     num_requests: int
@@ -224,6 +224,225 @@ def fit_draft_profile(
                         matched_rids=matched_rids,
                     )
 
+    best = _fit_step_ranges_and_clusters(
+        nonempty,
+        width,
+        max_prefix_steps,
+        min_step_samples,
+        total_steps,
+        pooled_bic,
+        scope,
+        src_tuple,
+        matched_rids,
+        best,
+    )
+    return best
+
+_TAIL_RANGE_EDGES = (20, 36, 68, 132)
+_RESIDUAL_PRIOR_STEPS = 12.0
+
+
+def _build_step_range_boundaries(
+    nonempty: Sequence[Mapping[int, int]],
+    max_prefix_steps: int,
+    min_step_samples: int,
+) -> list[tuple[int, int]]:
+    """Return active (lo, hi) step bins covering per-step prefix plus geometric tail."""
+    max_step = max((max(seq) for seq in nonempty if seq), default=-1)
+    if max_step < max_prefix_steps:
+        return []
+    candidates: list[tuple[int, int]] = [(i, i + 1) for i in range(max_prefix_steps)]
+    lo = max_prefix_steps
+    for edge in _TAIL_RANGE_EDGES:
+        if edge > lo and max_step >= lo:
+            candidates.append((lo, edge))
+            lo = edge
+    active: list[tuple[int, int]] = []
+    for bin_lo, bin_hi in candidates:
+        bin_n = sum(
+            1
+            for seq in nonempty
+            for s in seq
+            if bin_lo <= s < bin_hi
+        )
+        rem_n = sum(1 for seq in nonempty for s in seq if s >= bin_hi)
+        if bin_n >= min_step_samples and rem_n >= min_step_samples:
+            active.append((bin_lo, bin_hi))
+    # Require at least one range bin beyond max_prefix_steps to distinguish from per_step.
+    if not any(hi > max_prefix_steps for _, hi in active):
+        return []
+    return active
+
+
+def _bin_index(step: int, boundaries: Sequence[tuple[int, int]]) -> int:
+    for idx, (lo, hi) in enumerate(boundaries):
+        if lo <= step < hi:
+            return idx
+    return len(boundaries)
+
+
+def _bin_histograms(
+    seqs: Sequence[Mapping[int, int]],
+    boundaries: Sequence[tuple[int, int]],
+    width: int,
+) -> list[list[int]]:
+    hists = [[0] * width for _ in range(len(boundaries) + 1)]
+    for seq in seqs:
+        for step, val in seq.items():
+            hists[_bin_index(step, boundaries)][val - 1] += 1
+    return hists
+
+
+def _logsumexp(values: Sequence[float]) -> float:
+    m = max(values)
+    if not math.isfinite(m):
+        return m
+    return m + math.log(sum(math.exp(v - m) for v in values))
+
+
+def _fit_step_ranges_and_clusters(
+    nonempty: Sequence[Mapping[int, int]],
+    width: int,
+    max_prefix_steps: int,
+    min_step_samples: int,
+    total_steps: int,
+    pooled_bic: float,
+    scope: str,
+    src_tuple: tuple[str, ...],
+    matched_rids: int | None,
+    best: DraftProfileFit,
+) -> DraftProfileFit:
+    boundaries = _build_step_range_boundaries(
+        nonempty, max_prefix_steps, min_step_samples
+    )
+    if not boundaries:
+        return best
+
+    df_per_hist = width - 1
+    global_hists = _bin_histograms(nonempty, boundaries, width)
+    range_ll = sum(_multinomial_log_likelihood(h) for h in global_hists)
+    range_bic = _bic(range_ll, len(global_hists) * df_per_hist, total_steps)
+    if range_bic < best.bic:
+        best = DraftProfileFit(
+            kind="step_ranges",
+            config={
+                "step_ranges": [
+                    {"end_step": hi, "histogram": list(h)}
+                    for (_, hi), h in zip(boundaries, global_hists[:-1])
+                ],
+                "histogram": list(global_hists[-1]),
+            },
+            width=width,
+            num_requests=len(nonempty),
+            num_steps=total_steps,
+            bic=range_bic,
+            log_likelihood=range_ll,
+            pooled_bic=pooled_bic,
+            scope=scope,
+            source_files=src_tuple,
+            matched_rids=matched_rids,
+        )
+
+    # Candidate 4: K=2 residual-ranked request clusters with step-range bins.
+    # Captures persistent per-request acceptance heterogeneity (Jensen's inequality).
+    n_reqs = len(nonempty)
+    num_clusters = 2
+    if n_reqs < max(4 * min_step_samples, 80):
+        return best
+
+    global_means = [
+        (
+            sum((i + 1) * c for i, c in enumerate(h)) / sum(h)
+            if sum(h) > 0
+            else 1.0
+        )
+        for h in global_hists
+    ]
+
+    def _req_score(seq: Mapping[int, int]) -> float:
+        num = sum(
+            val - global_means[_bin_index(step, boundaries)]
+            for step, val in seq.items()
+        )
+        return num / (len(seq) + _RESIDUAL_PRIOR_STEPS)
+
+    ranked = sorted(nonempty, key=_req_score)
+    cluster_hists: list[list[list[int]]] = []
+    # Count distinct unshared histograms cleanly in BIC degrees of freedom.
+    distinct_hist_count = 0
+    per_bin_shared = [False] * len(global_hists)
+    raw_clusters: list[list[list[int]]] = []
+    for k in range(num_clusters):
+        chunk = ranked[k * n_reqs // num_clusters : (k + 1) * n_reqs // num_clusters]
+        raw_clusters.append(_bin_histograms(chunk, boundaries, width))
+
+    for bi in range(len(global_hists)):
+        if all(sum(raw_clusters[k][bi]) >= min_step_samples for k in range(num_clusters)):
+            distinct_hist_count += num_clusters
+        else:
+            per_bin_shared[bi] = True
+            distinct_hist_count += 1
+
+    for k in range(num_clusters):
+        hists_k = [
+            list(global_hists[bi]) if per_bin_shared[bi] else list(raw_clusters[k][bi])
+            for bi in range(len(global_hists))
+        ]
+        cluster_hists.append(hists_k)
+
+    # Precompute log-probabilities per (cluster, bin, val-1).
+    log_probs: list[list[list[float]]] = []
+    for k in range(num_clusters):
+        lp_k = []
+        for h in cluster_hists[k]:
+            tot = sum(h)
+            lp_k.append(
+                [math.log(c / tot) if (c > 0 and tot > 0) else -math.inf for c in h]
+            )
+        log_probs.append(lp_k)
+
+    log_prior = -math.log(num_clusters)
+    mix_ll = 0.0
+    for seq in nonempty:
+        comp_lls = []
+        for k in range(num_clusters):
+            s_ll = log_prior
+            for step, val in seq.items():
+                p = log_probs[k][_bin_index(step, boundaries)][val - 1]
+                if not math.isfinite(p):
+                    s_ll = -math.inf
+                    break
+                s_ll += p
+            comp_lls.append(s_ll)
+        mix_ll += _logsumexp(comp_lls)
+
+    mix_df = distinct_hist_count * df_per_hist + (num_clusters - 1)
+    mix_bic = _bic(mix_ll, mix_df, total_steps)
+    if mix_bic < best.bic:
+        profiles_cfg = []
+        for k in range(num_clusters):
+            profiles_cfg.append(
+                {
+                    "step_ranges": [
+                        {"end_step": hi, "histogram": list(h)}
+                        for (_, hi), h in zip(boundaries, cluster_hists[k][:-1])
+                    ],
+                    "histogram": list(cluster_hists[k][-1]),
+                }
+            )
+        best = DraftProfileFit(
+            kind="step_profiles",
+            config={"step_profiles": profiles_cfg},
+            width=width,
+            num_requests=n_reqs,
+            num_steps=total_steps,
+            bic=mix_bic,
+            log_likelihood=mix_ll,
+            pooled_bic=pooled_bic,
+            scope=scope,
+            source_files=src_tuple,
+            matched_rids=matched_rids,
+        )
     return best
 
 
