@@ -7,6 +7,7 @@ from typing import Optional
 from sglang_simulator.compat import (
     apply_simulator_server_args,
     attach_target_execution_config,
+    capture_dsv4_attn_backend,
     capture_target_execution_config,
     is_cpu_engine_enabled,
     validate_launch_runtime,
@@ -140,10 +141,13 @@ def main(argv: Optional[list[str]] = None) -> None:
         os.environ["SGLANG_SIMULATOR_CONFIG_PATH"] = simulation_args.sim_config_path
 
     ConfigManager.load_config()
+    target_dsv4_backend = capture_dsv4_attn_backend(raw_args)
     apply_simulator_server_args(raw_args)
     raw_server_args = ServerArgs.from_cli_args(raw_args)
     _attach_launch_command(raw_server_args, cli_argv, parser, raw_args)
     attach_target_execution_config(raw_server_args, target_execution)
+    if target_dsv4_backend is not None:
+        raw_server_args._simulator_dsv4_attn_backend = target_dsv4_backend
     server_args = simulation_server_args(raw_server_args)
 
     try:

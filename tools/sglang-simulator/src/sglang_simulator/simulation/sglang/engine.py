@@ -47,6 +47,7 @@ class SGLangSimulationEngine(Engine):
         from sglang_simulator.compat import (
             apply_simulator_server_args,
             attach_target_execution_config,
+            capture_dsv4_attn_backend,
             capture_target_execution_config,
         )
         from sglang_simulator.simulation.manager import ConfigManager
@@ -64,7 +65,14 @@ class SGLangSimulationEngine(Engine):
             if raw_server_args is not None
             else None
         ) or capture_target_execution_config(fields)
+        target_dsv4_backend = (
+            getattr(raw_server_args, "_simulator_dsv4_attn_backend", None)
+            if raw_server_args is not None
+            else None
+        ) or capture_dsv4_attn_backend(fields)
         apply_simulator_server_args(fields)
         server_args = ServerArgs(**fields)
         attach_target_execution_config(server_args, target_execution)
+        if target_dsv4_backend is not None:
+            server_args._simulator_dsv4_attn_backend = target_dsv4_backend
         super().__init__(server_args=simulation_server_args(server_args))
