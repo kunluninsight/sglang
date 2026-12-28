@@ -1,5 +1,5 @@
 from sglang_simulator.hook import BaseHook
-from sglang_simulator.simulation.manager import ConfigManager
+from sglang_simulator.simulation.manager import ConfigManager, StateManager
 from sglang_simulator.utils import get_logger
 
 logger = get_logger()
@@ -73,3 +73,29 @@ class C_UnifiedRadixCacheHook(BaseHook):
                 return original_queue_write_through_backup(self, action, *args, **kwargs)
 
             target._queue_write_through_backup = wrapped_queue_write_through_backup
+
+        original_fence_write_back = getattr(
+            target, "_fence_write_back_on_streams", None
+        )
+        if original_fence_write_back is not None:
+
+            def wrapped_fence_write_back(self, *args, **kwargs):
+                with StateManager.hicache_l2_write_back_scope():
+                    return original_fence_write_back(self, *args, **kwargs)
+
+            target._fence_write_back_on_streams = wrapped_fence_write_back
+
+        original_writing_check = getattr(target, "writing_check", None)
+        if original_writing_check is not None:
+
+            def wrapped_writing_check(self, write_back=False, *args, **kwargs):
+                if write_back:
+                    with StateManager.hicache_l2_write_back_scope():
+                        return original_writing_check(
+                            self, write_back=write_back, *args, **kwargs
+                        )
+                return original_writing_check(
+                    self, write_back=write_back, *args, **kwargs
+                )
+
+            target.writing_check = wrapped_writing_check
