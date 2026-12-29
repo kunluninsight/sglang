@@ -31,6 +31,28 @@ from sglang_simulator.simulation.sglang.kv_waves import (
 from sglang_simulator.simulation.types import RequestStats
 
 
+def test_session_replay_replaces_only_completed_sessions(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[3]))
+    from benchmark.simulator.session_cohort import SessionCohort
+
+    roots = [
+        {"session_id": name, "requests": [{"rid": name + x} for x in ("1", "2")]}
+        for name in ("a", "b", "c")
+    ]
+    queue = SessionCohort(roots, 2, ["c1", "b2", "a1", "b1"], sessions=2)
+    assert [queue.take()["rid"], queue.take()["rid"]] == ["a1", "b1"]
+    queue.finish("a1")
+    assert queue.take() is None  # An observed prefix is not a completed session.
+    queue.finish("b1")
+    assert queue.take()["rid"] == "b2"
+    queue.finish("b2")
+    assert queue.take()["rid"] == "c1"
+    queue.finish("c1")
+    assert not queue.ready and not queue.busy
+    with pytest.raises(ValueError):
+        SessionCohort(roots, 2, ["a2", "b1"], sessions=2)
+
+
 @pytest.mark.parametrize("cancel", [False, True])
 def test_pd_failure_drains_all_instance_request_tasks(monkeypatch, cancel):
     monkeypatch.syspath_prepend(str(Path(__file__).parents[3]))

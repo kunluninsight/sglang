@@ -827,6 +827,23 @@ The Autobench trace format uses timestamps in milliseconds:
 Random and ShareGPT workloads are also supported by the runner API and serving
 benchmark paths.
 
+For closed-loop multi-turn comparisons, the standalone
+[`SessionCohort`](../../benchmark/simulator/session_cohort.py) helper accepts
+roots in source order and a list of admitted request IDs. Each root has a
+`session_id` and a `requests` list of turns with unique `rid` values.
+
+```python
+from benchmark.simulator.session_cohort import SessionCohort
+
+queue = SessionCohort(roots, concurrency, admitted_ids, sessions=active_sessions)
+```
+
+Call `take()` until it returns `None`. Submit each returned turn to the
+router. On each successful final response call `finish(rid)` and resume
+dispatch. Stop on errors. Drain admitted requests and account for the
+measurement cutoff separately. Only complete sessions admit a replacement.
+The reference run supplies neither completion order nor worker assignments.
+
 ## Validation
 
 Run the CPU compatibility and unit tests from the repository root, with the
