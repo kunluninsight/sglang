@@ -3102,6 +3102,24 @@ class TestChatDisconnectAbort(CustomTestCase):
             self.assertFalse(abort.matches(other.obj.rid))
             self.assertFalse(other.abort_sent)
 
+    def test_delayed_batch_cleanup_skips_reused_rid(self):
+        tm = _make_tm_for_generate(self)
+        tm._dispatch_to_scheduler = Mock()
+        batch = GenerateReqInput(text=["a", "b"], rid=["job", "job-1"], stream=True)
+        batch.normalize_batch_and_arguments()
+        tm._init_req_state(batch)
+        cleanup = tm.create_abort_task(batch)
+        sibling = tm.rid_to_state["job-1"]
+        sibling.dispatched = True
+
+        # One row finished and another stream has already reused its ID.
+        replacement = self._make_streaming_state(tm, "job")
+        with patch("asyncio.sleep", new_callable=AsyncMock):
+            asyncio.run(cleanup())
+
+        self.assertFalse(replacement.abort_sent)
+        self.assertTrue(sibling.abort_sent)
+
     def test_group_abort_supersedes_exact_cleanup_once(self):
         tm = _make_tokenizer_manager(self)
         tm._dispatch_to_scheduler = Mock()
@@ -3197,6 +3215,8 @@ class TestChatDisconnectAbort(CustomTestCase):
             reused.dispatched = True
             tm.rid_to_state["job"] = reused
 
+            with patch("asyncio.sleep", new_callable=AsyncMock):
+                await tm.create_abort_task(mine.obj)()
             for live in (mine.obj, None):
                 with patch("asyncio.sleep", new_callable=AsyncMock):
                     await tm.create_abort_task(mine.obj, live_request=lambda: live)()
