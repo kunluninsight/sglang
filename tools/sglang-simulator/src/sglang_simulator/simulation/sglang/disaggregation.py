@@ -18,10 +18,10 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 import zmq
-
 from sglang_simulator.hook import BaseHook
 from sglang_simulator.simulation.manager.env import Envs
 from sglang_simulator.simulation.manager.state import StateManager
+from sglang_simulator.simulation.sglang.wire_layout import DirectLayout
 
 # Fixed latency and uncontended data time, in seconds.
 _WAVE_TIMES = struct.Struct("!dd")
@@ -557,7 +557,9 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
 
         def failure_exception(self):
             detail = (
-                f" ({self._recompute_error})" if self._recompute_error is not None else ""
+                f" ({self._recompute_error})"
+                if self._recompute_error is not None
+                else ""
             )
             raise RuntimeError(
                 f"Simulated KV handoff failed for bootstrap room {self.room.decode()}{detail}"
@@ -573,6 +575,7 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
             self.wave_index = 0
             self.estimator = mgr.estimator
             self.page_bytes = mgr.page_bytes
+            self.direct_layout = mgr.direct_layout
             self.peak_send_tokens = 0
             self.handoff_at = None
             if self.estimator is not None and self.estimator.handoff is not None:
@@ -651,18 +654,24 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
             if self.estimator:
                 self.estimator.finish_request(str(self.bootstrap_room))
 
-        def _pack_wave(self, kv_indices) -> bytes:
-            nbytes = len(kv_indices) * self.page_bytes
+        def _pack_wave(self, kv_indices, state_indices=None, *, send_aux=True) -> bytes:
+            if self.direct_layout is None:
+                groups = (len(kv_indices) * self.page_bytes,)
+            else:
+                groups = self.direct_layout.calls(
+                    len(kv_indices), state_indices, send_aux=send_aux
+                )
+            nbytes = sum(groups)
             work = nbytes / self.estimator.bandwidth + self.estimator.est_excursion(
                 nbytes, str(self.bootstrap_room), self.wave_index
             )
             self.wave_index += 1
-            return _WAVE_TIMES.pack(self.estimator.alpha, work)
+            return _WAVE_TIMES.pack(len(groups) * self.estimator.alpha, work)
 
-        def send(self, kv_indices, *args, **kwargs):
-            kwargs.pop("send_aux", None)
+        def send(self, kv_indices, state_indices=None, *args, **kwargs):
+            send_aux = kwargs.pop("send_aux", True)
             kwargs.pop("indices_event", None)
-            super().send(kv_indices, *args, **kwargs)
+            super().send(kv_indices, state_indices, *args, **kwargs)
             if self.estimator is None:
                 return
             if self.estimator.handoff is not None:
@@ -676,9 +685,8 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
                     )
                 return
             if self.connection is not None:
-                if not self.connection.send(
-                    b"wave", self.room, self._pack_wave(kv_indices)
-                ):
+                wave = self._pack_wave(kv_indices, state_indices, send_aux=send_aux)
+                if not self.connection.send(b"wave", self.room, wave):
                     self.abort()
 
         def notify_last_stage_done(self):
@@ -803,10 +811,10 @@ def install_transport_hooks():
 
     blocking = Envs.simulation_mode() == "BLOCKING"
     if blocking:
-        from sglang.srt.runtime_context import get_disagg
-
         from sglang_simulator.simulation.manager import ConfigManager
         from sglang_simulator.simulation.sglang.kv_transfer import KVTransferEstimator
+
+        from sglang.srt.runtime_context import get_disagg
 
         # Decode must skip physical metadata checks and rank discovery for
         # synthetic KV even when the request carries a real bootstrap address.
@@ -886,6 +894,7 @@ def install_transport_hooks():
                     self.pp_local_result = _pp_local_result_active()
                     self.estimator = None
                     self.page_bytes = 0
+                    self.direct_layout = None
                     config = ConfigManager.get_kv_transfer_config()
                     if config:
                         from sglang.srt.runtime_context import get_parallel
@@ -893,6 +902,10 @@ def install_transport_hooks():
                         self.page_bytes = _pp_page_bytes(
                             self.kv_args.kv_item_lens, get_parallel()
                         )
+                        if "direct_layout" in config:
+                            self.direct_layout = DirectLayout.from_registration(
+                                self.kv_args, get_parallel(), config["direct_layout"]
+                            )
                         nominal = (
                             ConfigManager.get_accelerator_info().inter_node_bandwidth_gb
                         )

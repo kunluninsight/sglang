@@ -16,9 +16,39 @@ from sglang_simulator.simulation.sglang.mem_pool_host import get_transfer_size_p
 from sglang_simulator.simulation.sglang.model_runner import (
     _attach_dspark_draft_swa_layers,
     _dspark_draft_swa_layers,
-    _dspark_swa_sizing_scope,
+    _dspark_kv_layout_scope,
     _dsv4_target_kv_layout_scope,
 )
+
+
+def test_direct_transfer_counts_state_and_aux_only_on_the_final_segment():
+    from sglang_simulator.simulation.sglang.wire_layout import DirectLayout
+
+    args = SimpleNamespace(
+        kv_item_lens=[128, 8],
+        state_types=["swa", "c128_state"],
+        state_item_lens=[[40, 40], [20]],
+    )
+    parallel = SimpleNamespace(pp_size=1, attn_cp_size=1, attn_tp_size=1)
+    profile = dict(
+        one_to_one=True,
+        staging_buffer=False,
+        kv_item_lens=[128, 8],
+        aux_item_lens=[32, 8],
+        states=[
+            dict(type="swa", widths=[40, 40], index=0),
+            dict(type="c128_state", widths=[20], index=1),
+            dict(type="swa", widths=[40], index=0, same_window=True),
+            dict(type="request_row", widths=[8], index=None),
+        ],
+    )
+    layout = DirectLayout.from_registration(args, parallel, profile)
+    assert layout.calls(2, None) == (272,)
+    assert layout.calls(2, [[8], []]) == (272, 80, 40, 8, 40)
+    assert layout.calls(0, [[6, 9], [3]], send_aux=False) == (160, 20, 80, 8)
+    parallel.pp_size = 2
+    with pytest.raises(ValueError, match="one-to-one"):
+        DirectLayout.from_registration(args, parallel, profile)
 
 
 def test_prefill_link_waits_for_last_stage_under_pp_local_result():
@@ -44,36 +74,17 @@ def test_prefill_link_waits_for_last_stage_under_pp_local_result():
     assert room not in link.rooms
 
 
-def test_dspark_swa_sizing_scope_and_pool_persisted_draft_layers(monkeypatch):
-    import importlib
+def test_dspark_kv_layout_and_pool_persisted_draft_layers():
     from sglang_simulator.simulation.sglang.sgl_kernel_hook import (
         install_load_utils_stub,
     )
 
     install_load_utils_stub()
-    try:
-        pool_configurator = importlib.import_module(
-            "sglang.srt.mem_cache.kv_cache_configurator.pool_sizing"
-        )
-    except ImportError:
-        pool_configurator = importlib.import_module(
-            "sglang.srt.model_executor.pool_configurator"
-        )
-
-    seen_overrides = []
-
-    class FakeContext:
-        def override(self, name, **kwargs):
-            seen_overrides.append((name, kwargs))
-
-    monkeypatch.setattr(
-        "sglang.srt.runtime_context.get_context", lambda: FakeContext()
+    from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
+        get_compress_state_ring_size,
+        resolve_compress_state_ring_size,
     )
-    monkeypatch.setattr(
-        pool_configurator,
-        "compute_swa_request_cap",
-        lambda *a, **kw: "sized",
-    )
+    from sglang.srt.runtime_context import get_context
 
     server_args = SimpleNamespace(
         _simulator_spec_algorithm="DSPARK", _simulator_verify_width=6
@@ -81,19 +92,14 @@ def test_dspark_swa_sizing_scope_and_pool_persisted_draft_layers(monkeypatch):
     model_config = SimpleNamespace(
         hf_text_config=SimpleNamespace(dspark_target_layer_ids=[10, 20, 30])
     )
-    with _dspark_swa_sizing_scope(server_args, model_config):
-        assert pool_configurator.compute_swa_request_cap() == "sized"
-
-    assert seen_overrides == [
-        (
-            "sim_dspark_swa_cap",
-            {"speculative_algorithm": "DSPARK", "speculative_num_draft_tokens": 6},
-        ),
-        (
-            "sim_dspark_swa_cap_restore",
-            {"speculative_algorithm": None, "speculative_num_draft_tokens": None},
-        ),
-    ]
+    with get_context().override_server_args(
+        speculative_algorithm=None, speculative_num_draft_tokens=None
+    ):
+        with _dspark_kv_layout_scope(server_args):
+            assert resolve_compress_state_ring_size(2) == get_compress_state_ring_size(
+                2, 6
+            )
+        assert resolve_compress_state_ring_size(2) == get_compress_state_ring_size(2)
 
     draft_layers = _dspark_draft_swa_layers(server_args, model_config)
     assert draft_layers == 3
@@ -183,7 +189,10 @@ def test_apply_simulator_server_args_dsv41_preserves_target_kv_layout(monkeypatc
     with _dsv4_target_kv_layout_scope(args):
         main_layout, comp_opt = deepseek_v4_memory_pool.select_dsv4_kv_layout()
         assert resolve_compressed_kv_layout(main_layout, 1, comp_opt) is KVLayout.V41
-        assert resolve_compressed_kv_layout(main_layout, 1, comp_opt).page_bytes(256) == 135_168
+        assert (
+            resolve_compressed_kv_layout(main_layout, 1, comp_opt).page_bytes(256)
+            == 135_168
+        )
     monkeypatch.delenv("SGLANG_DSV4_COMPRESSED_KV_LAYOUT", raising=False)
 
     # 2. Plain flashmla keeps native V4 layout on CPU (no target override).
@@ -232,10 +241,11 @@ def test_apply_simulator_server_args_dsv41_preserves_target_kv_layout(monkeypatc
 
 
 def test_eager_bootstrap_handoff_is_nonblocking_and_completes(monkeypatch):
+    from sglang_simulator.simulation.sglang import disaggregation as disagg
+
     from sglang.srt.disaggregation.base.conn import KVPoll
     from sglang.srt.disaggregation.fake.conn import FakeKVReceiver, FakeKVSender
     from sglang.srt.utils.network import get_free_port
-    from sglang_simulator.simulation.sglang import disaggregation as disagg
 
     prefill_port = get_free_port()
     decode_port = get_free_port()
@@ -256,7 +266,11 @@ def test_eager_bootstrap_handoff_is_nonblocking_and_completes(monkeypatch):
                 FakeKVSender, FakeKVReceiver
             )
             p_mgr = SimpleNamespace(
-                connections={}, estimator=None, page_bytes=0, pp_local_result=False
+                connections={},
+                estimator=None,
+                direct_layout=None,
+                page_bytes=0,
+                pp_local_result=False,
             )
             d_mgr = SimpleNamespace(connections={})
             addr = f"127.0.0.1:{prefill_port}"
@@ -267,7 +281,9 @@ def test_eager_bootstrap_handoff_is_nonblocking_and_completes(monkeypatch):
             for s in unmatched:
                 assert s.poll() == KVPoll.Bootstrapping
             elapsed = time.monotonic() - t0
-            assert elapsed < 0.05, f"unmatched poll should be non-blocking, took {elapsed:.3f}s"
+            assert elapsed < 0.05, (
+                f"unmatched poll should be non-blocking, took {elapsed:.3f}s"
+            )
             for s in unmatched:
                 s.clear()
 
@@ -314,10 +330,11 @@ def test_parse_cpu_list_and_cuda_wheel_cpu_affinity_fallback():
 def test_decode_retraction_rebootstrap_dispatches_and_is_thread_safe(monkeypatch):
     """Verify BLOCKING rebootstrap dispatches HTTP recompute and handles all 3
     failure/completion orderings strictly on the scheduler thread."""
+    from sglang_simulator.simulation.sglang import disaggregation as disagg
+
     from sglang.srt.disaggregation.base.conn import KVPoll
     from sglang.srt.disaggregation.fake.conn import FakeKVReceiver, FakeKVSender
     from sglang.srt.utils.network import get_free_port
-    from sglang_simulator.simulation.sglang import disaggregation as disagg
 
     received = []
     done_ev = threading.Event()
@@ -379,13 +396,15 @@ def test_decode_retraction_rebootstrap_dispatches_and_is_thread_safe(monkeypatch
             "B": object,
         }.get(cls_type),
     )
-    fake_mc = SimpleNamespace(maybe_init_shared_mooncake_transfer_engine=lambda *a, **k: None)
+    fake_mc = SimpleNamespace(
+        maybe_init_shared_mooncake_transfer_engine=lambda *a, **k: None
+    )
 
     try:
         with (
             patch("sglang.srt.runtime_context.get_serving", return_value=serving),
             patch("sglang.srt.runtime_context.get_parallel", return_value=par),
-        patch.object(disagg, "_per_rank_bandwidth", return_value=False),
+            patch.object(disagg, "_per_rank_bandwidth", return_value=False),
             patch.object(disagg, "_decode_endpoint", return_value=decode_endpoint),
             patch("sglang.srt.disaggregation.utils", fake_utils, create=True),
             patch(
@@ -412,7 +431,11 @@ def test_decode_retraction_rebootstrap_dispatches_and_is_thread_safe(monkeypatch
                     max_workers=2, thread_name_prefix="sim-rebootstrap"
                 )
                 p_mgr = SimpleNamespace(
-                    connections={}, estimator=None, page_bytes=0, pp_local_result=False
+                    connections={},
+                    estimator=None,
+                    direct_layout=None,
+                    page_bytes=0,
+                    pp_local_result=False,
                 )
 
                 # Case 1: Normal dispatch succeeds.
@@ -436,7 +459,9 @@ def test_decode_retraction_rebootstrap_dispatches_and_is_thread_safe(monkeypatch
                 rcv_err.abort = tracked_abort
                 d_mgr.submit_prefill_recompute(rcv_err, {"rid": "req-err"})
                 deadline = time.monotonic() + 5.0
-                while not rcv_err._recompute_future.done() and time.monotonic() < deadline:
+                while (
+                    not rcv_err._recompute_future.done() and time.monotonic() < deadline
+                ):
                     time.sleep(0.005)
                 assert abort_threads == []
                 assert rcv_err.poll() == KVPoll.Failed
@@ -540,7 +565,9 @@ def test_transport_hooks_rebind_bootstrap_only_when_loaded(monkeypatch):
 
     # Order 2: bootstrap module IS already loaded -> cached reference is rebound.
     fake_mc2 = SimpleNamespace(maybe_init_shared_mooncake_transfer_engine=sentinel)
-    fake_bootstrap = SimpleNamespace(maybe_init_shared_mooncake_transfer_engine=sentinel)
+    fake_bootstrap = SimpleNamespace(
+        maybe_init_shared_mooncake_transfer_engine=sentinel
+    )
     monkeypatch.setattr(disagg, "_TRANSPORT_HOOKS_INSTALLED", False)
     monkeypatch.setitem(sys.modules, "sglang.srt.distributed.bootstrap", fake_bootstrap)
     with (

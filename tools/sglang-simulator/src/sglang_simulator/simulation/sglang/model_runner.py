@@ -108,9 +108,7 @@ def _dsv4_target_kv_layout_scope(server_args):
                 option = envs.SGLANG_DSV4_COMPRESSED_KV_LAYOUT.get().lower()
                 if mode != "v41_new":
                     mode = "v41"
-                return (
-                    KVLayout.V41_NEW if mode == "v41_new" else KVLayout.V41
-                ), option
+                return (KVLayout.V41_NEW if mode == "v41_new" else KVLayout.V41), option
 
             stack.enter_context(
                 patch.object(
@@ -147,55 +145,25 @@ def _dsv4_target_kv_layout_scope(server_args):
 
 
 @contextmanager
-def _dspark_swa_sizing_scope(server_args, model_config):
-    """Preserve DSPARK verify width during SWA pool sizing."""
-    if getattr(server_args, "_simulator_spec_algorithm", None) != "DSPARK":
+def _dspark_kv_layout_scope(server_args):
+    """Expose the deployment spec only while native KV pools are configured.
+
+    The simulator runs a target-only worker. Native sizing, allocation and
+    request-state transport all derive their geometry from the spec bag, so
+    they need the same width even though no real draft model is loaded.
+    """
+    algorithm = getattr(server_args, "_simulator_spec_algorithm", None)
+    if algorithm != "DSPARK":
         yield
         return
     width = getattr(server_args, "_simulator_verify_width", None)
-    if not width:
-        yield
-        return
+    if type(width) is not int or width < 1:
+        raise ValueError("Missing or invalid DSPARK verification width")
 
-    import importlib
-    from sglang.srt.runtime_context import get_context
+    from sglang.srt.runtime_context import get_spec
 
-    pool_configurator = None
-    for mod_name in (
-        "sglang.srt.mem_cache.kv_cache_configurator.pool_sizing",
-        "sglang.srt.model_executor.pool_configurator",
-    ):
-        try:
-            mod = importlib.import_module(mod_name)
-        except ImportError:
-            continue
-        if hasattr(mod, "compute_swa_request_cap"):
-            pool_configurator = mod
-            break
-    if pool_configurator is None:
-        yield
-        return
-
-    original_cap = pool_configurator.compute_swa_request_cap
-
-    def dspark_swa_request_cap(*cap_args, **cap_kwargs):
-        ctx = get_context()
-        ctx.override(
-            "sim_dspark_swa_cap",
-            speculative_algorithm="DSPARK",
-            speculative_num_draft_tokens=width,
-        )
-        try:
-            return original_cap(*cap_args, **cap_kwargs)
-        finally:
-            ctx.override(
-                "sim_dspark_swa_cap_restore",
-                speculative_algorithm=None,
-                speculative_num_draft_tokens=None,
-            )
-
-    with patch.object(
-        pool_configurator, "compute_swa_request_cap", dspark_swa_request_cap
+    with get_spec().override(
+        speculative_algorithm=algorithm, speculative_num_draft_tokens=width
     ):
         yield
 
@@ -741,7 +709,7 @@ class C_KVCacheConfiguratorHook(BaseHook):
             with (
                 model_parallel_layout(self.server_args),
                 _dsv4_target_kv_layout_scope(self.server_args),
-                _dspark_swa_sizing_scope(self.server_args, getattr(self, "model_config", None)),
+                _dspark_kv_layout_scope(self.server_args),
             ):
                 return wrapped_configure(self, *args, **kwargs)
 

@@ -49,7 +49,7 @@ def test_pp_handoff_and_timeout_are_isolated_by_room(monkeypatch):
     estimator = Mock(alpha=0.0, bandwidth=1e9, handoff=None)
     estimator.est_excursion.return_value = 0.0
     prefill = SimpleNamespace(
-        connections={}, estimator=estimator, page_bytes=30 * 10**6
+        connections={}, estimator=estimator, direct_layout=None, page_bytes=30 * 10**6
     )
     addr = "127.0.0.1:8998"
     parallel = get_parallel()
@@ -145,7 +145,11 @@ def test_pp_local_result_sender_routes_waves_and_finish_from_last_stage(monkeypa
     estimator = Mock(alpha=0.0, bandwidth=1e9, handoff=None)
     estimator.est_excursion.return_value = 0.0
     prefill = SimpleNamespace(
-        connections={}, estimator=estimator, page_bytes=20 * 10**6, pp_local_result=True
+        connections={},
+        estimator=estimator,
+        direct_layout=None,
+        page_bytes=20 * 10**6,
+        pp_local_result=True,
     )
     addr = "127.0.0.1:8999"
     parallel = get_parallel()
@@ -213,7 +217,11 @@ def test_pp_local_result_backpressure_retries_in_order_and_aborts_on_timeout(
     monkeypatch.setattr(pd, "_decode_endpoint", lambda: "decode")
     sender, _ = pd._wall_clock_endpoints(FakeKVSender, FakeKVReceiver)
     prefill = SimpleNamespace(
-        connections={}, estimator=estimator, page_bytes=20 * 10**6, pp_local_result=True
+        connections={},
+        estimator=estimator,
+        direct_layout=None,
+        page_bytes=20 * 10**6,
+        pp_local_result=True,
     )
     with parallel.override(attn_tp_rank=0, attn_dp_rank=0, pp_rank=1, pp_size=2):
         last_stage = sender(prefill, addr, 301)
@@ -229,7 +237,11 @@ def test_pp_local_result_backpressure_retries_in_order_and_aborts_on_timeout(
     sock2 = make_flaky_socket({2})
     monkeypatch.setattr(pd, "_connect", lambda _: sock2)
     prefill2 = SimpleNamespace(
-        connections={}, estimator=estimator, page_bytes=20 * 10**6, pp_local_result=True
+        connections={},
+        estimator=estimator,
+        direct_layout=None,
+        page_bytes=20 * 10**6,
+        pp_local_result=True,
     )
     with parallel.override(attn_tp_rank=0, attn_dp_rank=0, pp_rank=1, pp_size=2):
         last_stage2 = sender(prefill2, addr, 302)
@@ -246,7 +258,11 @@ def test_pp_local_result_backpressure_retries_in_order_and_aborts_on_timeout(
     sock3 = make_flaky_socket({1, 2})
     monkeypatch.setattr(pd, "_connect", lambda _: sock3)
     prefill3 = SimpleNamespace(
-        connections={}, estimator=estimator, page_bytes=20 * 10**6, pp_local_result=True
+        connections={},
+        estimator=estimator,
+        direct_layout=None,
+        page_bytes=20 * 10**6,
+        pp_local_result=True,
     )
     with parallel.override(attn_tp_rank=0, attn_dp_rank=0, pp_rank=1, pp_size=2):
         last_stage3 = sender(prefill3, addr, 303)
@@ -307,7 +323,9 @@ def test_last_finish_progresses_on_native_pp_transfer_pass(monkeypatch, expired)
 
     monkeypatch.setattr(pd, "_connect", lambda _: SimpleNamespace(send_multipart=send))
     sender, _ = pd._wall_clock_endpoints(FakeKVSender, FakeKVReceiver)
-    mgr = SimpleNamespace(estimator=None, page_bytes=0, pp_local_result=True)
+    mgr = SimpleNamespace(
+        estimator=None, direct_layout=None, page_bytes=0, pp_local_result=True
+    )
     with get_parallel().override(attn_tp_rank=0, pp_rank=1, pp_size=2):
         last = sender(mgr, "127.0.0.1:8997", 304)
         last.send([0])
