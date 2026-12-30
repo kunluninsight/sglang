@@ -1,0 +1,13 @@
+{
+  "round": 2,
+  "attempts": [
+    {
+      "attempt": "g02",
+      "policy": "T1",
+      "backend": "gpu",
+      "revision": "ca90e046a3b5ea389805b1af27951760b90f944c",
+      "status": "rejected_before_traffic"
+    }
+  ],
+  "retained": "F1"
+}
