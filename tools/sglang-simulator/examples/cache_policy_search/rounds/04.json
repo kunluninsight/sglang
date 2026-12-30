@@ -1,0 +1,13 @@
+{
+  "round": 4,
+  "attempts": [
+    {
+      "attempt": "g04",
+      "policy": "T2",
+      "backend": "gpu",
+      "revision": "6bbf6e98fe70be0386cda1e73262263f58f7bf0c",
+      "status": "measured"
+    }
+  ],
+  "retained": "T2"
+}
