@@ -1,0 +1,20 @@
+{
+  "round": 3,
+  "attempts": [
+    {
+      "attempt": "s04",
+      "policy": "T48",
+      "backend": "sim",
+      "revision": "cfce3dea4dd1af9635bdd3b9c4f72ac85bf38e80",
+      "status": "measured"
+    },
+    {
+      "attempt": "s05",
+      "policy": "H48",
+      "backend": "sim",
+      "revision": "7bd446dc02ca40fef713ed47c58bd32c91a85620",
+      "status": "measured"
+    }
+  ],
+  "retained": "H48"
+}
