@@ -1,0 +1,7 @@
+{
+  "parent": "W48",
+  "changes": {
+    "evict": "lfu",
+    "threshold": 0
+  }
+}
