@@ -1,0 +1,27 @@
+{
+  "round": 5,
+  "attempts": [
+    {
+      "attempt": "s06",
+      "policy": "H44",
+      "backend": "sim",
+      "revision": "2d41941aa0c00257eaf7c0215537a3edb604399a",
+      "status": "measured"
+    },
+    {
+      "attempt": "s07",
+      "policy": "H52",
+      "backend": "sim",
+      "revision": "fb4da7a6c0e8010ed98a7ca64e7a2ae3cabfa5a0",
+      "status": "measured"
+    },
+    {
+      "attempt": "s08",
+      "policy": "W48",
+      "backend": "sim",
+      "revision": "7306e3492f819f0acf85a995dc515cce2d19a09b",
+      "status": "measured"
+    }
+  ],
+  "retained": "H48"
+}

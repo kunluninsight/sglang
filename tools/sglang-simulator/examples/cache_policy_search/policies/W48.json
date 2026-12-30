@@ -1,0 +1,6 @@
+{
+  "parent": "H48",
+  "changes": {
+    "write": "write_through"
+  }
+}
