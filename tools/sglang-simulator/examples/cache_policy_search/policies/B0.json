@@ -1,0 +1,9 @@
+{
+  "parent": null,
+  "changes": {
+    "host": 240,
+    "evict": "lru",
+    "write": "write_back",
+    "threshold": 0
+  }
+}
