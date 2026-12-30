@@ -1,0 +1,34 @@
+{
+  "round": 6,
+  "attempts": [
+    {
+      "attempt": "s09",
+      "policy": "H46",
+      "backend": "sim",
+      "revision": "dfca4c5a810e1cb391dc73afbb7fe74f5879eb31",
+      "status": "measured"
+    },
+    {
+      "attempt": "s10",
+      "policy": "H50",
+      "backend": "sim",
+      "revision": "1a457067d9e5de44ffdac1177e87ff952c63874c",
+      "status": "measured"
+    },
+    {
+      "attempt": "s11",
+      "policy": "W72",
+      "backend": "sim",
+      "revision": "a8f12425d041ee0dfa3b259a2f0d12b3cb3eca30",
+      "status": "measured"
+    },
+    {
+      "attempt": "s12",
+      "policy": "WF",
+      "backend": "sim",
+      "revision": "83874fcd1fa29dcf1848803dff50f1d4eb321aa4",
+      "status": "measured"
+    }
+  ],
+  "retained": "H48"
+}
