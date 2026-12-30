@@ -1,0 +1,7 @@
+{
+  "parent": "F1",
+  "changes": {
+    "evict": "tlru",
+    "threshold": 147456
+  }
+}
