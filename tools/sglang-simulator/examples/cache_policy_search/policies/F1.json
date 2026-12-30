@@ -1,0 +1,8 @@
+{
+  "parent": "B0",
+  "changes": {
+    "evict": "lfu",
+    "host": 256,
+    "write": "write_through"
+  }
+}
