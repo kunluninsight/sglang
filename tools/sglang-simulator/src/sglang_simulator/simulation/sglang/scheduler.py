@@ -813,6 +813,7 @@ class C_SchedulerHook(BaseHook):
                 if (
                     C_SchedulerHook.REQ_DISPATCHER.has_next()
                     and not getattr(scheduler, "result_queue", ())
+                    and not getattr(scheduler, "inflight_steps", ())
                     and not has_inflight_pp_mb
                     and len(running_batch.reqs) == 0
                 ):

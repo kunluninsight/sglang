@@ -117,7 +117,7 @@ def test_ignore_cpu_overhead_requires_offline(monkeypatch, mode, ignore):
 def test_offline_idle_host_work_is_counted_once(
     monkeypatch, previous_token_time, last_real_time, host_work, ignore_cpu_overhead
 ):
-    """Idle host work only delays the next token when it overruns its arrival."""
+    """Only a drained scheduler may skip to the next arrival and absorb idle host work."""
     from types import SimpleNamespace
 
     from sglang_simulator.simulation.manager import StateManager
@@ -204,6 +204,12 @@ def test_offline_idle_host_work_is_counted_once(
         StateManager.set_global_clock(previous_token_time)
         StateManager.set_last_real_time_ts(last_real_time)
         clock.now += host_work
+        scheduler.inflight_steps = [batch]
+        scheduler.get_new_batch_prefill()
+        assert StateManager.get_global_clock() == previous_token_time
+        assert StateManager.get_last_real_time_ts() == last_real_time
+
+        scheduler.inflight_steps.clear()
         scheduler.get_new_batch_prefill()
         clock.now += 0.002
         StateManager.set_current_inference_dur(0.010)
