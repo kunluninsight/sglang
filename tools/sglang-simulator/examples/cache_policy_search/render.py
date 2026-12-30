@@ -48,8 +48,6 @@ def render(name, *, target):
         options["radix_eviction_policy"] = policy["evict"]
     if policy["evict"] == "tlru":
         config = {"threshold": policy["threshold"], "next_prompt_estimate": 0}
-        if target == "gpu":
-            config = json.dumps(config, separators=(",", ":"))
         options["radix_eviction_policy_config"] = config
     if target == "gpu":
         return {key.replace("_", "-"): value for key, value in options.items()}
