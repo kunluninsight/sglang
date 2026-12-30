@@ -1,0 +1,6 @@
+{
+  "parent": "WF",
+  "changes": {
+    "evict": "slru"
+  }
+}
