@@ -1,0 +1,13 @@
+{
+  "round": 1,
+  "attempts": [
+    {
+      "attempt": "s01",
+      "policy": "T32",
+      "backend": "sim",
+      "revision": "48bfd0b533fa464fd39aab8a684876c467d88311",
+      "status": "measured"
+    }
+  ],
+  "retained": "T32"
+}
